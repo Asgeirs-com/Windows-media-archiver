@@ -1,4 +1,3 @@
-
 # Windows Disk Migration Runbook
 
 Move family photos and videos off old Windows hard disks onto a new external
@@ -114,23 +113,35 @@ scp user@windows-pc:'C:/Manifests/mediatypes.cfg' /srv/manifests/
 
 ## 5. Per disk: mount and pull
 
+Mount each disk's share anywhere under a parent directory, e.g. `/mnt/shares`.
+The share name and mount folder name do **not** matter: the puller identifies
+which share is which disk by fingerprint (sample paths + exact sizes from the
+manifest), so `//windows-pc/OldDiskD` can be mounted as `/mnt/shares/disk1`.
+
 ```bash
-sudo mkdir -p /mnt/wind
-sudo mount -t cifs //windows-pc/OldDiskD /mnt/wind \
+sudo mkdir -p /mnt/shares/disk1
+sudo mount -t cifs //windows-pc/OldDiskD /mnt/shares/disk1 \
   -o credentials=/etc/smb.cred,vers=3.0,uid=$USER,gid=$USER,ro
+# repeat for each disk: disk2, disk3, ...
 
 mkdir -p /mnt/archive            # external exFAT disk, auto-mounted or mount it
 python3 diskpuller.py pull \
-  --manifest '/srv/manifests/manifest-D-*.jsonl' \
-  --src-root /mnt/wind \
+  --manifest '/srv/manifests/manifest-*.jsonl' \
+  --src-root /mnt/shares \
   --dest /mnt/archive \
   --state /srv/state/copied.jsonl
 ```
 
+One command covers every mounted disk at once. The puller prints the mapping it
+found (`Disk D-4A1B2C3D -> /mnt/shares/disk1`) before copying starts; a disk
+whose share is not mounted is skipped with a clear error, the rest still pull.
+
 What happens:
 
+- Each manifest is self-describing: its first line is a `_meta` header with the
+  disk label, drive letter, scan time and stage.
 - Duplicates are resolved **before** anything is pulled (winner = shortest
-  original path). Duplicate bytes never cross the network.
+  original path), also **across disks**. Duplicate bytes never cross the network.
 - Each file is streamed while a SHA-256 is computed inline; size is always
   verified, the hash too whenever the manifest has one.
 - Files land under `/mnt/archive/<stage>/<year>/<year-month>/` using the

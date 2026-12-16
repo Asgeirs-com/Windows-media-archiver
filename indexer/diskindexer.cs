@@ -23,6 +23,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -54,6 +55,7 @@ namespace DiskIndexer
         static Dictionary<string, string> _extToStage = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         static readonly List<string> _errors = new List<string>();
         static long _bytesHashed = 0;
+        static volatile bool _abort = false;
 
         // Skipped anywhere in the tree (system junk / app data, not user media).
         static readonly HashSet<string> SkipDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -123,6 +125,16 @@ namespace DiskIndexer
             string cfgPath = args.Length >= 4 ? args[3] : FindCfg();
             Directory.CreateDirectory(outDir);
 
+            // Graceful Ctrl+C: stop after the current item, write partial manifests,
+            // keep resume state. Re-running the same command continues where it stopped.
+            Console.CancelKeyPress += delegate(object s, ConsoleCancelEventArgs e)
+            {
+                e.Cancel = true;   // no hard kill: we stop cleanly ourselves
+                _abort = true;
+                Console.WriteLine();
+                Console.WriteLine("      Ctrl+C received: stopping after the current item (a large file can take a moment) ...");
+            };
+
             // ---------- Load stage definitions ----------
             _stages = LoadConfig(cfgPath);
             if (_stages.Count == 0)
@@ -153,6 +165,7 @@ namespace DiskIndexer
             }
             catch { label = root.Substring(0, 1) + "-NOSERIAL-" + DateTime.Now.ToString("yyyyMMddHHmmss"); }
             if (!string.IsNullOrEmpty(userLabel)) label = userLabel;   // manual override wins
+            Console.WriteLine("Disk label: " + label + "  (identify the disk and its share by this)");
 
             string resumePath = Path.Combine(outDir, "resume-" + label + ".tsv");
             string errorPath = Path.Combine(outDir, "errors-" + label + ".txt");
@@ -200,15 +213,31 @@ namespace DiskIndexer
             }
 
             StreamWriter resume = new StreamWriter(resumePath, true, Encoding.UTF8);
-            int candidates = 0, hashed = 0, resumed = 0, failures = 0;
-            long totalCandidateBytes = 0;
+            resume.AutoFlush = true;   // every completed hash lands on disk immediately: survive crashes AND show progress
+            int hashed = 0, resumed = 0, failures = 0;
+            long processed = 0;
+
+            // Pre-count candidates so progress is visible from the start.
+            long candidates = 0, candidateBytes = 0, totalBytes = 0;
             foreach (KeyValuePair<long, List<Rec>> kv in bySize)
             {
+                if (kv.Value.Count < 2) continue;
+                candidates += kv.Value.Count;
+                foreach (Rec r in kv.Value) candidateBytes += r.Size;
+            }
+            foreach (Rec r in recs) totalBytes += r.Size;
+            Console.WriteLine("      Dedup candidates: {0} of {1} files ({2:0.0} of {3:0.0} GB media) need hashing.",
+                candidates, recs.Count, candidateBytes / 1073741824.0, totalBytes / 1073741824.0);
+
+            Stopwatch reportClock = Stopwatch.StartNew();
+            Stopwatch totalClock = Stopwatch.StartNew();
+            foreach (KeyValuePair<long, List<Rec>> kv in bySize)
+            {
+                if (_abort) break;                                   // Ctrl+C: stop hashing, save state below
                 if (kv.Value.Count < 2) continue;            // unique size => cannot be a duplicate
                 foreach (Rec r in kv.Value)
                 {
-                    candidates++;
-                    totalCandidateBytes += r.Size;
+                    if (_abort) break;
                     if (r.Size == 0) { r.Sha256 = EmptySha256; continue; }  // all empty files identical
                     string prev;
                     if (done.TryGetValue(r.RelPath, out prev) && prev.Length > 0)
@@ -227,21 +256,38 @@ namespace DiskIndexer
                         failures++;
                         _errors.Add("HASH " + r.RelPath + " :: " + err);
                     }
-                    if ((hashed + failures) % 500 == 0)
-                        Console.WriteLine("      hashed {0} files, {1:0.0} GB read, {2} failed",
-                            hashed + failures, _bytesHashed / 1073741824.0, failures);
+                    processed = hashed + failures;
+                    if (reportClock.ElapsedMilliseconds >= 15000)
+                    {
+                        double secs = totalClock.Elapsed.TotalSeconds;
+                        double rate = secs > 0 ? _bytesHashed / 1048576.0 / secs : 0;   // MB/s, new reads only
+                        long remaining = candidateBytes - _bytesHashed;                 // ETA assumes no reused hashes
+                        double eta = rate > 0 ? remaining / 1048576.0 / rate : 0;
+                        int etaMin = (int)(eta / 60); int etaSec = ((int)eta) % 60;
+                        Console.WriteLine("      {0}/{1} candidates ({2:0}%), {3:0.0}/{4:0.0} GB read, {5:0.0} MB/s, ETA ~{6:00}:{7:00}, {8} failed",
+                            processed, candidates, 100.0 * processed / (candidates > 0 ? candidates : 1),
+                            _bytesHashed / 1073741824.0, candidateBytes / 1073741824.0,
+                            rate, etaMin, etaSec, failures);
+                        reportClock.Restart();
+                    }
                 }
             }
             resume.Close();
-            double pct = totalCandidateBytes > 0 ? 100.0 * _bytesHashed / totalCandidateBytes : 0;
             Console.WriteLine("      Candidates: {0} ({1:0.0} GB). Newly hashed: {2}. Reused: {3}. Failed: {4}.",
-                candidates, totalCandidateBytes / 1073741824.0, hashed, resumed, failures);
+                candidates, candidateBytes / 1073741824.0, hashed, resumed, failures);
 
             // ---------- Write one manifest per stage (full rewrite each run) ----------
             foreach (StageDef sd in _stages)
             {
                 string manifest = Path.Combine(outDir, "manifest-" + label + "-" + sd.Name + ".jsonl");
-                WriteManifest(manifest, recs, sd.Name);
+                // Self-describing header line: disk label, drive letter, root, stage, scan time.
+                StringBuilder m = new StringBuilder(160);
+                m.Append("{\"_meta\":1,\"disk\":").Append(Json(label));
+                m.Append(",\"drive\":").Append(Json(root.Substring(0, 2)));
+                m.Append(",\"root\":").Append(Json(root));
+                m.Append(",\"stage\":").Append(Json(sd.Name));
+                m.Append(",\"scanned\":").Append(Json(DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"))).Append("}");
+                WriteManifest(manifest, recs, sd.Name, m.ToString());
                 Console.WriteLine("  " + manifest);
             }
 
@@ -252,7 +298,10 @@ namespace DiskIndexer
                 foreach (string e in _errors) w.WriteLine(e);
             }
 
-            Console.WriteLine("Done.");
+            if (_abort)
+                Console.WriteLine("Stopped by user (Ctrl+C): all progress saved. Re-run the same command to continue.");
+            else
+                Console.WriteLine("Done.");
             if (_errors.Count > 0) Console.WriteLine("  WARNING: {0} errors, see {1}", _errors.Count, errorPath);
             return _errors.Count > 0 ? 1 : 0;
         }
@@ -338,6 +387,7 @@ namespace DiskIndexer
         // ---------- walking / hashing / output ----------
         static void Walk(string longDir, string relDir, List<Rec> recs)
         {
+            if (_abort) return;   // Ctrl+C: unwind the directory recursion quickly
             string pattern = longDir.EndsWith("\\") ? longDir + "*" : longDir + "\\*";
             WIN32_FIND_DATA d;
             IntPtr h = FindFirstFileEx(pattern, FindExInfoBasic, out d, FindExSearchNameMatch,
@@ -436,10 +486,11 @@ namespace DiskIndexer
             }
         }
 
-        static void WriteManifest(string path, List<Rec> recs, string stageName)
+        static void WriteManifest(string path, List<Rec> recs, string stageName, string metaLine)
         {
             using (StreamWriter w = new StreamWriter(path, false, new UTF8Encoding(false)))
             {
+                w.WriteLine(metaLine);   // header; consumers skip lines containing "_meta"
                 foreach (Rec r in recs)
                 {
                     if (r.StageName != stageName) continue;

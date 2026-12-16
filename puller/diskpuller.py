@@ -1,19 +1,21 @@
-
 #!/usr/bin/env python3
 """diskpuller.py — Linux-side puller for the Windows media disk migration.
 
 Reads JSONL manifests produced by diskindexer.exe (Windows), pulls unique files
-from a mounted read-only SMB share, verifies them, and records progress in an
-append-only state file. A second subcommand ('finalize') runs exiftool/ffprobe on
-the LOCAL copies (per the stage's 'tool' in mediatypes.cfg), reorganizes them
-into EXIF-date folders, and builds the final SQLite index.
+from mounted read-only SMB shares, verifies them, and records progress in an
+append-only state file. --src-root points at a directory containing one or more
+mounted shares: each manifest's disk is matched to its share automatically by
+fingerprint (sample paths + exact sizes), so share/mount names don't matter.
+A second subcommand ('finalize') runs exiftool/ffprobe on the LOCAL copies (per
+the stage's 'tool' in mediatypes.cfg), reorganizes them into EXIF-date folders,
+and builds the final SQLite index.
 
 Python 3.8+, standard library only. exiftool and ffprobe needed for 'finalize'
 stages with tool = exif / video.
 
 Usage:
-  python3 diskpuller.py pull   --manifest '/srv/manifests/manifest-D-*.jsonl' \
-                                --src-root /mnt/wind --dest /mnt/archive
+  python3 diskpuller.py pull   --manifest '/srv/manifests/manifest-*.jsonl' \
+                                --src-root /mnt/shares --dest /mnt/archive
   python3 diskpuller.py finalize --dest /mnt/archive --db /srv/index.db \
                                  --cfg /srv/manifests/mediatypes.cfg
 """
@@ -62,6 +64,8 @@ def load_manifests(patterns):
                     if not isinstance(r, dict):
                         err("WARN: non-object line in %s, skipped" % path)
                         continue
+                    if "_meta" in r:
+                        continue   # manifest header line (disk label, drive, scan time)
                     seen += 1
                     yield label, r
     err("Loaded %d manifest records." % seen)
@@ -70,6 +74,45 @@ def load_manifests(patterns):
 def src_file(src_root, rel_path):
     parts = [p for p in rel_path.split("\\") if p not in ("", ".")]
     return os.path.join(src_root, *parts)
+
+
+# ------------------------------------------------------------- share matching
+def match_share_dir(base, recs):
+    """Locate the mounted share for one disk under `base`.
+
+    CIFS cannot expose a Windows volume serial, so we fingerprint instead:
+    sample records (path + exact size) are probed against `base` itself and its
+    immediate subdirectories. A directory where a majority of samples exist
+    with exactly the right size is that disk's share. Share and mount names are
+    irrelevant; the content identifies the disk.
+    Returns (dir, best_score, samples_tested); dir is None on no match."""
+    samples = [r for r in recs if r.get("path") and isinstance(r.get("size"), int)]
+    if not samples:
+        return None, 0, 0
+    step = max(1, len(samples) // 5)
+    samples = samples[::step][:5]
+    candidates = [base]
+    try:
+        candidates += [os.path.join(base, d) for d in sorted(os.listdir(base))
+                       if os.path.isdir(os.path.join(base, d))]
+    except OSError:
+        pass
+    best, best_score = None, 0
+    for cand in candidates:
+        score = 0
+        for r in samples:
+            p = src_file(cand, r["path"])
+            try:
+                if os.path.isfile(p) and os.path.getsize(p) == r["size"]:
+                    score += 1
+            except OSError:
+                pass
+        if score > best_score:
+            best, best_score = cand, score
+    need = max(1, (len(samples) + 1) // 2)   # majority of samples
+    if best_score >= need:
+        return best, best_score, len(samples)
+    return None, best_score, len(samples)
 
 
 # ---------------------------------------------------------------- state file
@@ -201,6 +244,28 @@ def cmd_pull(args):
     err("Files to consider: %d. Winners: %d. Duplicate records: %d."
         % (len(manifest_items), len(to_pull), len(dup_pairs)))
 
+    # Match every manifest's disk to its mounted share under --src-root.
+    groups = {}
+    for label, r in manifest_items:
+        groups.setdefault(label, []).append(r)
+    label_dirs = {}
+    for label in sorted(groups):
+        d, score, n = match_share_dir(args.src_root, groups[label])
+        if d is None:
+            err("ERROR: no matching share for disk %s under %s (best candidate matched %d/%d samples)."
+                % (label, args.src_root, score, n))
+        else:
+            label_dirs[label] = d
+            err("Disk %s -> %s" % (label, d))
+    missing = sorted(set(groups) - set(label_dirs))
+    if missing:
+        err("Skipping %d disk(s) with no matching share: %s" % (len(missing), ", ".join(missing)))
+    to_pull = [t for t in to_pull if t[0] in label_dirs]
+    to_pull.sort(key=lambda t: (t[0], t[1]["path"]))   # coherent per-disk progress
+    if not to_pull:
+        err("ERROR: nothing to pull (no share matched any manifest under %s)." % args.src_root)
+        return 1
+
     os.makedirs(args.dest, exist_ok=True)
     os.makedirs(os.path.dirname(args.state) or ".", exist_ok=True)
     state_f = open(args.state, "a", encoding="utf-8")
@@ -239,7 +304,7 @@ def cmd_pull(args):
             with open(dup_csv, "a", newline="", encoding="utf-8") as cf:
                 csv.writer(cf).writerow(["(pulled-earlier)", "", label, r["path"], r["size"], sha or ""])
             continue
-        src = src_file(args.src_root, r["path"])
+        src = src_file(label_dirs[label], r["path"])
         name = r["path"].split("\\")[-1]
         dst = dest_slot(args.dest, r["stage"], r.get("mtime"), name)
         try:
@@ -440,7 +505,8 @@ def main():
     p = sub.add_parser("pull", help="pull unique files from a mounted SMB share")
     p.add_argument("--manifest", nargs="+", required=True,
                    help="manifest JSONL file(s) or glob pattern(s)")
-    p.add_argument("--src-root", required=True, help="mount point of the Windows share")
+    p.add_argument("--src-root", required=True,
+                   help="directory containing the mounted Windows share(s); each disk is matched to its share by fingerprint")
     p.add_argument("--dest", required=True, help="destination root on the external disk")
     p.add_argument("--state", default="copied.jsonl", help="append-only state file (resume log)")
 
