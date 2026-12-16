@@ -1,0 +1,194 @@
+
+# Windows Disk Migration Runbook
+
+Move family photos and videos off old Windows hard disks onto a new external
+exFAT harddisk, via a Linux machine, with a hash-verified, duplicate-free,
+EXIF-organized result. Two tools: **diskindexer.exe** (Windows, C#) and
+**diskpuller.py** (Linux, Python), plus one shared config: **mediatypes.cfg**.
+
+```mermaid
+flowchart LR
+    A[Windows PC<br/>diskindexer.exe] -->|JSONL manifests<br/>one per stage| B[Linux box]
+    B -->|SMB read-only pull<br/>dedup-aware| A
+    B --> C[exFAT external disk<br/>one folder per stage]
+    C --> D[exiftool + ffprobe<br/>on local copies]
+    D --> E[index.db + duplicates.csv]
+```
+
+---
+
+## 1. Configure what gets indexed: mediatypes.cfg
+
+One text file decides which files count, on **both machines**. Each `[section]`
+is a *stage* with its own manifest file and its own folder on the archive:
+
+| Key | Meaning |
+| --- | --- |
+| `tool` | `exif` (photos: exiftool + date folders), `video` (ffprobe + date folders), or `none` (copied and indexed only, e.g. archives) |
+| `extensions` | space-separated, no dot, case-insensitive; if two stages claim one, the first wins |
+
+The default stages are chosen for securing family albums: **camera/phone
+captures only**. Photos: JPG/JPEG, HEIC/HEIF (iPhone), camera RAW (CR2, NEF,
+ARW, DNG...), TIFF (flatbed album scans). Clips: MOV (iPhone), AVI, MP4, AVCHD
+(MTS/M2TS), DV/MOD/TOD (tape camcorders). Deliberately **not** indexed: PNG,
+BMP, GIF, WebP, PSD (screenshots/exports) and MKV/WebM/FLV/VOB (downloaded or
+ripped video).
+
+- Want PNG back anyway? Add `png` to `[photos]`.
+- Want archive analysis later? Remove the `;` in front of the `[archives]`
+  section (zip/rar/7z) and re-index. It flows through the same pipeline with
+  `tool = none`.
+- **Keep the file identical on both machines**: Windows decides what to index
+  with it, Linux decides how to handle each stage with it.
+
+## 2. On the Windows PC: build and run the indexer
+
+1. Save the C# source as `diskindexer.cs` and the config as `mediatypes.cfg`
+   in a folder, e.g. `C:\Manifests`.
+2. Open a **Command Prompt** (no Visual Studio, no installs needed) and compile:
+
+   ```
+   C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /out:diskindexer.exe diskindexer.cs
+   ```
+
+3. Run once per disk, from the folder containing `mediatypes.cfg`:
+
+   ```
+   diskindexer.exe D:\ C:\Manifests
+   diskindexer.exe E:\ C:\Manifests
+   ```
+
+What you get in `C:\Manifests` per disk:
+
+| File | Meaning |
+| --- | --- |
+| `manifest-<label>-<stage>.jsonl` | one per stage (photos/clips/...): path, size, mtime, sha256 (if dedup candidate) |
+| `resume-<label>.tsv` | hashing progress, enables crash-safe resume |
+| `errors-<label>.txt` | any file or folder that could not be read |
+
+- `<label>` is drive letter + NTFS volume serial (e.g. `D-4A1B2C3D`), so two
+  disks that both used letter `D:` can never be mixed up.
+- Only files whose **size is shared with another file** get hashed (identical
+  content always has identical size, so no duplicate can be missed). This cuts
+  disk reads dramatically and is gentle on old drives.
+- If the scan is interrupted, just run the same command again: enumeration
+  redone in minutes, previously hashed files skipped.
+- Everything not listed in `mediatypes.cfg` is ignored completely, as are
+  `$RECYCLE.BIN`, junctions and system folders.
+- Without `mediatypes.cfg` present, the indexer uses built-in defaults that
+  match the config's default stages.
+
+## 3. Share each disk read-only
+
+On the Windows PC, for each disk: right-click the drive → **Properties** →
+**Sharing** → **Advanced Sharing** → tick *Share this folder* → **Permissions** →
+give your user **Read** only, and untick everything else. Note the share name
+(one share per disk, e.g. `OldDiskD`).
+
+## 4. On the Linux box: preparation (once)
+
+```bash
+sudo apt install cifs-utils exiftool ffmpeg exfatprogs python3
+```
+
+Format the external harddisk as **exFAT** (works on Linux, Mac and Windows):
+replace `/dev/sdX` with the correct device, double-check with `lsblk` first!
+
+```bash
+sudo mkfs.exfat -L "MediaArchive" /dev/sdX1
+```
+
+Create a credentials file `/etc/smb.cred` (mode 600):
+
+```
+username=yourwindowsuser
+password=yourwindowspassword
+```
+
+Copy the manifest files **and the same mediatypes.cfg** from the Windows PC:
+
+```bash
+scp user@windows-pc:'C:/Manifests/manifest-*.jsonl' /srv/manifests/
+scp user@windows-pc:'C:/Manifests/mediatypes.cfg' /srv/manifests/
+```
+
+## 5. Per disk: mount and pull
+
+```bash
+sudo mkdir -p /mnt/wind
+sudo mount -t cifs //windows-pc/OldDiskD /mnt/wind \
+  -o credentials=/etc/smb.cred,vers=3.0,uid=$USER,gid=$USER,ro
+
+mkdir -p /mnt/archive            # external exFAT disk, auto-mounted or mount it
+python3 diskpuller.py pull \
+  --manifest '/srv/manifests/manifest-D-*.jsonl' \
+  --src-root /mnt/wind \
+  --dest /mnt/archive \
+  --state /srv/state/copied.jsonl
+```
+
+What happens:
+
+- Duplicates are resolved **before** anything is pulled (winner = shortest
+  original path). Duplicate bytes never cross the network.
+- Each file is streamed while a SHA-256 is computed inline; size is always
+  verified, the hash too whenever the manifest has one.
+- Files land under `/mnt/archive/<stage>/<year>/<year-month>/` using the
+  file's mtime, written to a `.part` name and atomically renamed, so a crash
+  never leaves a fake complete copy.
+- Interrupted? Re-run the same command: already-copied files are skipped.
+- A file that already exists from an earlier disk (same hash) is not copied
+  again, and is recorded in `duplicates.csv` instead.
+
+After the last disk: unmount, and give the disks a rest.
+
+## 6. Finalize: EXIF-date folders, metadata, index
+
+```bash
+python3 diskpuller.py finalize \
+  --dest /mnt/archive \
+  --state /srv/state/copied.jsonl \
+  --db /srv/index.db \
+  --cfg /srv/manifests/mediatypes.cfg
+```
+
+- `exiftool` reads the local photos (fast, no network): files move into folders
+  by their **EXIF date**; those without usable EXIF stay in their mtime folder
+  (shown as `kept` in the summary).
+- `ffprobe` extracts codec, resolution, duration and creation time for clips;
+  clips without a creation date stay on mtime folders.
+- Stages with `tool = none` (archives) are indexed as-is.
+- Keep `index.db` on the Linux machine's own disk, not on the exFAT drive.
+
+Result on the external disk:
+
+```
+MediaArchive/
+  photos/2011/2011-07/IMG_4821.JPG
+  clips/2014/2014-03/holiday.mov
+  archives/2015/2015-01/backup.zip        ← only if you enabled [archives]
+  duplicates.csv        ← every discarded duplicate path, and what won
+  pull-errors.jsonl     ← every file that failed, with the reason
+```
+
+Useful index queries:
+
+```sql
+SELECT count(*) FROM files;                          -- total media kept
+SELECT sum(size)/1e9 FROM files;                      -- GB on disk
+SELECT * FROM files WHERE stage='photos' AND taken LIKE '2009%';
+SELECT dup_src FROM duplicates WHERE sha256 = (SELECT sha256 FROM files WHERE dst LIKE '%IMG_4821%');
+```
+
+## 7. Troubleshooting
+
+- **"SHA-256 mismatch"** in `pull-errors.jsonl`: the source changed between
+  index and pull (or a flaky disk). Re-run the indexer for that disk, then pull
+  again.
+- **Mount fails with `vers=3.0`**: the share name or firewall is wrong; Windows
+  10 supports SMB3, so it is not the protocol.
+- **Read errors on the Windows side** (`errors-*.txt` growing, disk clicking):
+  stop. That disk gets the `ddrescue` treatment first, from a live Linux USB.
+- **A stage is missing on the Linux side** (`WARN: stage '...' not in config`):
+  the Linux `mediatypes.cfg` differs from the Windows one; copy it over.
+- **exFAT**: no journal, always eject/unmount cleanly before unplugging.
