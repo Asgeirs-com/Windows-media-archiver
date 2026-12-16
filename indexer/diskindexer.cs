@@ -1,4 +1,3 @@
-
 // diskindexer.cs — Windows-side media disk indexer (config-driven stages).
 //
 // Phase 1: enumerate files on a disk that match any stage in mediatypes.cfg
@@ -66,13 +65,20 @@ namespace DiskIndexer
         const string EmptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
         #region Win32
+        // NOTE: FILETIME is two 32-bit words (4-byte aligned), NOT a 64-bit long.
+        // Declaring these as long inserts padding, shifts every following field by
+        // 4 bytes, garbles filenames, hides "." and "..", and causes infinite
+        // recursion (StackOverflowException). Found by test T2.
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         struct WIN32_FIND_DATA
         {
             public uint dwFileAttributes;
-            public long ftCreationTime;
-            public long ftLastAccessTime;
-            public long ftLastWriteTime;
+            public uint ftCreationTimeLow;
+            public uint ftCreationTimeHigh;
+            public uint ftLastAccessTimeLow;
+            public uint ftLastAccessTimeHigh;
+            public uint ftLastWriteTimeLow;
+            public uint ftLastWriteTimeHigh;
             public uint nFileSizeHigh;
             public uint nFileSizeLow;
             public uint dwReserved0;
@@ -208,7 +214,7 @@ namespace DiskIndexer
                     if (done.TryGetValue(r.RelPath, out prev) && prev.Length > 0)
                     { r.Sha256 = prev; resumed++; continue; }
                     string err;
-                    string sha = HashFile("\\\\?\\" + root + "\\" + r.RelPath, out err);
+                    string sha = HashFile(root, r.RelPath, out err);
                     if (sha != null)
                     {
                         r.Sha256 = sha;
@@ -239,7 +245,12 @@ namespace DiskIndexer
                 Console.WriteLine("  " + manifest);
             }
 
-            File.WriteAllLines(errorPath, _errors.ToArray(), Encoding.UTF8);
+            // BOM-free UTF-8 (project convention): an empty error file must be
+            // truly 0 bytes, not a 3-byte UTF-8 BOM. Found by test T2.
+            using (StreamWriter w = new StreamWriter(errorPath, false, new UTF8Encoding(false)))
+            {
+                foreach (string e in _errors) w.WriteLine(e);
+            }
 
             Console.WriteLine("Done.");
             if (_errors.Count > 0) Console.WriteLine("  WARNING: {0} errors, see {1}", _errors.Count, errorPath);
@@ -365,7 +376,8 @@ namespace DiskIndexer
                     r.Ext = ext;
                     r.StageName = stageName;
                     r.Size = unchecked((long)(((ulong)d.nFileSizeHigh << 32) | d.nFileSizeLow));
-                    r.Mtime = DateTime.FromFileTimeUtc(d.ftLastWriteTime).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'");
+                    long ftLastWrite = unchecked((long)(((ulong)d.ftLastWriteTimeHigh << 32) | d.ftLastWriteTimeLow));
+                    r.Mtime = DateTime.FromFileTimeUtc(ftLastWrite).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'");
                     recs.Add(r);
                 }
                 while (FindNextFile(h, out d));
@@ -377,12 +389,29 @@ namespace DiskIndexer
             finally { FindClose(h); }
         }
 
-        static string HashFile(string longPath, out string err)
+        static string HashFile(string root, string relPath, out string err)
+        {
+            // Open the plain path first: .NET Framework FileStream often rejects
+            // "\\?\" device paths outright, and plain paths work for everything
+            // under 260 chars (the common case). Only if that fails (genuinely
+            // long path) do we retry with the "\\?\" form. Found by test T2.
+            string plain = root + "\\" + relPath;
+            string firstErr;
+            string sha = TryHash(plain, out firstErr);
+            if (sha != null) { err = null; return sha; }
+            string secondErr;
+            sha = TryHash("\\\\?\\" + plain, out secondErr);
+            if (sha != null) { err = null; return sha; }
+            err = secondErr != null ? secondErr : firstErr;
+            return null;
+        }
+
+        static string TryHash(string path, out string err)
         {
             err = null;
             try
             {
-                using (FileStream fs = new FileStream(longPath, FileMode.Open, FileAccess.Read,
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read,
                     FileShare.Read | FileShare.Write | FileShare.Delete))
                 using (SHA256 sha = SHA256.Create())
                 {
