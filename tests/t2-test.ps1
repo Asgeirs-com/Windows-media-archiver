@@ -18,7 +18,8 @@ param(
     [string]$Indexer = "",
     [string]$Root    = "C:\T2",
     [string]$Out     = "C:\T2out",
-    [string]$Label   = "mydisk"
+    [string]$Label   = "mydisk",
+    [switch]$Keep                # keep fixture and output folders for inspection
 )
 
 $candidates = @(
@@ -120,8 +121,15 @@ Check ((Test-Path $errPath) -and ((Get-Item $errPath).Length -eq 0)) "errors fil
 Write-Host ""
 if ($fail -eq 0) {
     Write-Host "T2 PASSED: $pass checks passed. diskindexer.exe is ready for real disks." -ForegroundColor Green
+    if ($Keep) {
+        Write-Host "Fixture and output kept for inspection: $Root, $Out"
+    } else {
+        Remove-Item -Recurse -Force $Root, $Out -ErrorAction SilentlyContinue
+        Write-Host "Cleaned up $Root and $Out. (Pass -Keep to keep them next time.)"
+    }
     exit 0
 } else {
-    Write-Host "T2 FAILED: $fail check(s) failed. Paste this whole output back into the chat." -ForegroundColor Red
+    Write-Host "T2 FAILED: $fail check(s) failed. Artifacts kept in $Root and $Out for inspection." -ForegroundColor Red
+    Write-Host "Paste this whole output back into the chat."
     exit 1
 }
