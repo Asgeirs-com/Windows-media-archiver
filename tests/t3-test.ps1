@@ -77,7 +77,7 @@ for ($i = 0; $i -lt $big.Length; $i++) { $big[$i] = $i % 256 }
 Write-Host "2. Enumerating both disks ..."
 $enumA = (& $exe $RootA $Out $LabelA 2>&1 | Out-String)
 Check ($LASTEXITCODE -eq 0) "enumerate disk A exit 0"
-Check ($enumA -match "diskindexer 1\.4") "exe is the expected build (1.4)"
+Check ($enumA -match "diskindexer 1\.5") "exe is the expected build (1.5)"
 $null = (& $exe $RootB $Out $LabelB 2>&1 | Out-String)
 Check ($LASTEXITCODE -eq 0) "enumerate disk B exit 0"
 

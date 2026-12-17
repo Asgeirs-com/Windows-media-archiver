@@ -137,7 +137,7 @@ namespace DiskIndexer
         #endregion
 
         // Bump on every behavior change; tests assert this so exe/test skew is caught.
-        const string Version = "1.4 (2026-12-17)";
+        const string Version = "1.5 (2026-12-17)";
 
         static int Main(string[] args)
         {
@@ -383,19 +383,37 @@ namespace DiskIndexer
             // same read); only (size + head) collisions pay for a tail read in stage B.
             _pending = 0;
             List<Thread> workers = new List<Thread>();
+            // Read cost is deterministic (we know every size): budget the bytes
+            // per disk up front so each worker can print a real ETA.
+            Dictionary<string, long> estA = new Dictionary<string, long>(StringComparer.Ordinal);
+            long estATotal = 0, countATotal = 0;
+            foreach (KeyValuePair<string, List<RRef>> kv in byLabel)
+            {
+                long est = 0;
+                foreach (RRef c in kv.Value)
+                    if (c.R.Size > 0) est += Math.Min(c.R.Size, 16 * 1024);
+                estA[kv.Key] = est;
+                estATotal += est;
+                countATotal += kv.Value.Count;
+            }
+            P(string.Format("Stage A - head fingerprints: {0:N0} files, est {1:0.0} GB of reads, all disks in parallel.",
+                countATotal, estATotal / 1073741824.0));
+            Stopwatch phaseClock = Stopwatch.StartNew();
             foreach (KeyValuePair<string, List<RRef>> kv in byLabel)
             {
                 if (_abort) break;
                 string label = kv.Key;
                 List<RRef> list = kv.Value;
-                Thread t = new Thread(delegate() { FingerprintStageA(dir, label, list); });
+                long est = estA[label];
+                Thread t = new Thread(delegate() { FingerprintStageA(dir, label, list, est); });
                 t.Start();
                 workers.Add(t);
             }
             foreach (Thread t in workers) t.Join();
             workers.Clear();
             long pending = Interlocked.Read(ref _pending);
-            P(string.Format("Stage A complete: {0:0.0} GB of head reads across all disks.", _bytesHashed / 1073741824.0));
+            P(string.Format("Stage A complete: {0:0.0} GB read in {1:0.0} min.", _bytesHashed / 1073741824.0,
+                phaseClock.Elapsed.TotalMinutes));
 
             // ---------- global grouping on (size + fingerprint) ----------
             Dictionary<string, List<RRef>> byFp = new Dictionary<string, List<RRef>>(StringComparer.Ordinal);
@@ -419,20 +437,33 @@ namespace DiskIndexer
                             if (!needTail.TryGetValue(c.M.Label, out g)) { g = new List<RRef>(); needTail[c.M.Label] = g; }
                             g.Add(c);
                         }
-            long tailCount = 0;
-            foreach (KeyValuePair<string, List<RRef>> kv in needTail) tailCount += kv.Value.Count;
-            P(string.Format("Tier 2, stage B - (size + head) collisions needing a tail read: {0} files.", tailCount));
+            long tailCount = 0, tailEstTotal = 0;
+            Dictionary<string, long> estB = new Dictionary<string, long>(StringComparer.Ordinal);
+            foreach (KeyValuePair<string, List<RRef>> kv in needTail)
+            {
+                tailCount += kv.Value.Count;
+                long est = 0;
+                foreach (RRef c in kv.Value) est += Math.Min(c.R.Size, 128 * 1024);
+                estB[kv.Key] = est;
+                tailEstTotal += est;
+            }
+            P(string.Format("Stage B - (size + head) collisions needing a tail read: {0:N0} files, est {1:0.0} GB.",
+                tailCount, tailEstTotal / 1073741824.0));
+            phaseClock.Restart();
             foreach (KeyValuePair<string, List<RRef>> kv in needTail)
             {
                 if (_abort) break;
                 string label = kv.Key;
                 List<RRef> list = kv.Value;
-                Thread t = new Thread(delegate() { FingerprintStageB(dir, label, list); });
+                long est = estB[label];
+                Thread t = new Thread(delegate() { FingerprintStageB(dir, label, list, est); });
                 t.Start();
                 workers.Add(t);
             }
             foreach (Thread t in workers) t.Join();
             workers.Clear();
+            P(string.Format("Stage B complete: {0:0.0} GB read in {1:0.0} min.", _bytesHashed / 1073741824.0,
+                phaseClock.Elapsed.TotalMinutes));
 
             // ---------- tier 3: full hash for probable duplicates, one worker per disk ----------
             byFp = new Dictionary<string, List<RRef>>(StringComparer.Ordinal);
@@ -457,18 +488,29 @@ namespace DiskIndexer
                             fullCount++;
                             fullBytes += c.R.Size;
                         }
-            P(string.Format("Tier 3 - probable duplicates to confirm with a full hash: {0} files ({1:0.0} GB).",
+            P(string.Format("Stage 3 - probable duplicates to confirm with a full hash: {0:N0} files, {1:0.0} GB.",
                 fullCount, fullBytes / 1073741824.0));
+            Dictionary<string, long> est3 = new Dictionary<string, long>(StringComparer.Ordinal);
+            foreach (KeyValuePair<string, List<RRef>> kv in needFullMap)
+            {
+                long est = 0;
+                foreach (RRef c in kv.Value) est += c.R.Size;
+                est3[kv.Key] = est;
+            }
+            phaseClock.Restart();
             foreach (KeyValuePair<string, List<RRef>> kv in needFullMap)
             {
                 if (_abort) break;
                 string label = kv.Key;
                 List<RRef> list = kv.Value;
-                Thread t = new Thread(delegate() { FullHashStage(dir, label, list); });
+                long est = est3[label];
+                Thread t = new Thread(delegate() { FullHashStage(dir, label, list, est); });
                 t.Start();
                 workers.Add(t);
             }
             foreach (Thread t in workers) t.Join();
+            P(string.Format("Stage 3 complete: {0:0.0} GB read in {1:0.0} min.", _bytesHashed / 1073741824.0,
+                phaseClock.Elapsed.TotalMinutes));
 
             // ---------- duplicate statistics (name is a REPORT signal, never a criterion) ----------
             long dupGroups = 0, dupFiles = 0, sameNameGroups = 0, unconfirmed = 0;
@@ -527,7 +569,7 @@ namespace DiskIndexer
         // label's records, its own resume file, and the lock-protected helpers.
         static long _pending = 0;
 
-        static void FingerprintStageA(string dir, string label, List<RRef> list)
+        static void FingerprintStageA(string dir, string label, List<RRef> list, long estBytes)
         {
             try
             {
@@ -542,7 +584,10 @@ namespace DiskIndexer
                 Dictionary<string, string> done = LoadResume(Path.Combine(dir, "resume-" + label + ".tsv"));
                 StreamWriter rw = new StreamWriter(Path.Combine(dir, "resume-" + label + ".tsv"), true, new UTF8Encoding(false));
                 rw.AutoFlush = true;   // survive crashes: every result lands on disk immediately
+                P(string.Format("Disk {0}: stage A - {1:N0} candidates, est {2:0.0} GB of head reads.",
+                    label, list.Count, estBytes / 1073741824.0));
                 int reused = 0, fresh = 0, failed = 0;
+                long myBytes = 0, windowBytes = 0;
                 Stopwatch clock = Stopwatch.StartNew();
                 foreach (RRef c in list)
                 {
@@ -565,6 +610,9 @@ namespace DiskIndexer
                     }
                     string err;
                     string fp = FingerprintHead(root, r.RelPath, r.Size, out err);
+                    long readCost = Math.Min(r.Size, 16 * 1024);   // deterministic read cost
+                    myBytes += readCost;
+                    windowBytes += readCost;
                     if (fp != null)
                     {
                         r.Fp = fp;
@@ -578,11 +626,18 @@ namespace DiskIndexer
                         failed++;
                         E("HEADFP " + label + " " + r.RelPath + " :: " + err);
                     }
-                    if (clock.ElapsedMilliseconds >= 15000)
+                    if (clock.ElapsedMilliseconds >= 30000)
                     {
-                        P(string.Format("      {0}: stage A {1}/{2} candidates ({3:0.0} GB read) ...",
-                            label, reused + fresh, list.Count, _bytesHashed / 1073741824.0));
+                        double secs = clock.Elapsed.TotalSeconds;
+                        double rate = secs > 0 ? windowBytes / 1048576.0 / secs : 0;
+                        double eta = rate > 0 ? Math.Max(0, estBytes - myBytes) / 1048576.0 / rate : 0;
+                        P(string.Format("      {0}: A {1:N0}/{2:N0} ({3:0}%) {4:0.00}/{5:0.0} GB, {6:0.0} MB/s, ETA ~{7:00}:{8:00}",
+                            label, reused + fresh, list.Count,
+                            100.0 * (reused + fresh) / Math.Max(1, list.Count),
+                            myBytes / 1073741824.0, estBytes / 1073741824.0, rate,
+                            (int)(eta / 60), ((int)eta) % 60));
                         clock.Restart();
+                        windowBytes = 0;
                     }
                 }
                 rw.Close();
@@ -594,7 +649,7 @@ namespace DiskIndexer
             }
         }
 
-        static void FingerprintStageB(string dir, string label, List<RRef> list)
+        static void FingerprintStageB(string dir, string label, List<RRef> list, long estBytes)
         {
             try
             {
@@ -603,6 +658,7 @@ namespace DiskIndexer
                 StreamWriter rw = new StreamWriter(Path.Combine(dir, "resume-" + label + ".tsv"), true, new UTF8Encoding(false));
                 rw.AutoFlush = true;
                 int fresh = 0, reused = 0, failed = 0;
+                long myBytes = 0, windowBytes = 0;
                 Stopwatch clock = Stopwatch.StartNew();
                 foreach (RRef c in list)
                 {
@@ -613,6 +669,9 @@ namespace DiskIndexer
                     { r.Fp = prev; reused++; continue; }
                     string err;
                     string fp = FingerprintFile(root, r.RelPath, r.Size, out err);   // 64KB head + 64KB tail
+                    long readCost = Math.Min(r.Size, 128 * 1024);
+                    myBytes += readCost;
+                    windowBytes += readCost;
                     if (fp != null)
                     {
                         r.Fp = fp;
@@ -625,11 +684,18 @@ namespace DiskIndexer
                         failed++;
                         E("TAILFP " + label + " " + r.RelPath + " :: " + err);
                     }
-                    if (clock.ElapsedMilliseconds >= 15000)
+                    if (clock.ElapsedMilliseconds >= 30000)
                     {
-                        P(string.Format("      {0}: stage B {1}/{2} probable duplicates ({3:0.0} GB read) ...",
-                            label, reused + fresh, list.Count, _bytesHashed / 1073741824.0));
+                        double secs = clock.Elapsed.TotalSeconds;
+                        double rate = secs > 0 ? windowBytes / 1048576.0 / secs : 0;
+                        double eta = rate > 0 ? Math.Max(0, estBytes - myBytes) / 1048576.0 / rate : 0;
+                        P(string.Format("      {0}: B {1:N0}/{2:N0} ({3:0}%) {4:0.00}/{5:0.0} GB, {6:0.0} MB/s, ETA ~{7:00}:{8:00}",
+                            label, reused + fresh, list.Count,
+                            100.0 * (reused + fresh) / Math.Max(1, list.Count),
+                            myBytes / 1073741824.0, estBytes / 1073741824.0, rate,
+                            (int)(eta / 60), ((int)eta) % 60));
                         clock.Restart();
+                        windowBytes = 0;
                     }
                 }
                 rw.Close();
@@ -641,7 +707,7 @@ namespace DiskIndexer
             }
         }
 
-        static void FullHashStage(string dir, string label, List<RRef> list)
+        static void FullHashStage(string dir, string label, List<RRef> list, long estBytes)
         {
             try
             {
@@ -650,6 +716,7 @@ namespace DiskIndexer
                 StreamWriter rw = new StreamWriter(Path.Combine(dir, "resume-" + label + ".tsv"), true, new UTF8Encoding(false));
                 rw.AutoFlush = true;
                 long doneCount = 0, reuseCount = 0, failCount = 0;
+                long myBytes = 0, windowBytes = 0;
                 Stopwatch clock = Stopwatch.StartNew();
                 foreach (RRef c in list)
                 {
@@ -660,6 +727,8 @@ namespace DiskIndexer
                     { r.Sha256 = prev.Substring(7); reuseCount++; continue; }
                     string err;
                     string sha = HashFile(root, r.RelPath, out err);
+                    myBytes += r.Size;
+                    windowBytes += r.Size;
                     if (sha != null)
                     {
                         r.Sha256 = sha;
@@ -672,15 +741,22 @@ namespace DiskIndexer
                         failCount++;
                         E("FULLHASH " + label + " " + r.RelPath + " :: " + err);
                     }
-                    if (clock.ElapsedMilliseconds >= 15000)
+                    if (clock.ElapsedMilliseconds >= 30000)
                     {
-                        P(string.Format("      {0}: tier 3 {1}/{2} confirmed ({3:0.0} GB read) ...",
-                            label, doneCount + reuseCount, list.Count, _bytesHashed / 1073741824.0));
+                        double secs = clock.Elapsed.TotalSeconds;
+                        double rate = secs > 0 ? windowBytes / 1048576.0 / secs : 0;
+                        double eta = rate > 0 ? Math.Max(0, estBytes - myBytes) / 1048576.0 / rate : 0;
+                        P(string.Format("      {0}: T3 {1:N0}/{2:N0} ({3:0}%) {4:0.00}/{5:0.0} GB, {6:0.0} MB/s, ETA ~{7:00}:{8:00}",
+                            label, doneCount + reuseCount, list.Count,
+                            100.0 * (doneCount + reuseCount) / Math.Max(1, list.Count),
+                            myBytes / 1073741824.0, estBytes / 1073741824.0, rate,
+                            (int)(eta / 60), ((int)eta) % 60));
                         clock.Restart();
+                        windowBytes = 0;
                     }
                 }
                 rw.Close();
-                P(string.Format("Disk {0}: tier 3 done - {1} confirmed (reused {2}), failed {3}.", label, doneCount, reuseCount, failCount));
+                P(string.Format("Disk {0}: stage 3 done - {1} confirmed (reused {2}), failed {3}.", label, doneCount, reuseCount, failCount));
             }
             catch (Exception ex)
             {

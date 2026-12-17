@@ -71,7 +71,7 @@ Write-Host "2. Running indexer (enumerate only) ..."
 $run1 = (& $exe $Root $Out $Label 2>&1 | Out-String)
 Write-Host $run1
 Check ($LASTEXITCODE -eq 0) "indexer exit code 0"
-Check ($run1 -match "diskindexer 1\.4") "exe is the expected build (1.4): if this fails, recompile from the current source"
+Check ($run1 -match "diskindexer 1\.5") "exe is the expected build (1.5): if this fails, recompile from the current source"
 Check ($run1 -match "Metadata only") "console says no files were read"
 
 # ---------------------------------------------------------------- verify
