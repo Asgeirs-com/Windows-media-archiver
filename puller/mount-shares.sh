@@ -32,15 +32,40 @@ command -v smbclient >/dev/null || { echo "ERROR: smbclient missing (apt install
 command -v mount.cifs >/dev/null || { echo "ERROR: cifs-utils missing (apt install cifs-utils)" >&2; exit 1; }
 
 echo "Listing shares on //$IP ..."
-SHARES=$(smbclient -L "//$IP" -A "$CRED" -N -g 2>/dev/null |
+SMBERR=$(mktemp)
+SHARES=$(smbclient -L "//$IP" -A "$CRED" -g 2>"$SMBERR" |
     awk -F'|' '$1=="Disk" && $2 !~ /\$$/ && tolower($2) !~ /^(ipc|admin|print)/ {print $2}')
 
 if [ -z "$SHARES" ]; then
+    # Some smbclient builds mis-handle -g. Fall back to the human-readable
+    # listing (which is known to work interactively) and parse the share
+    # table's "name Type" columns. Share names with spaces would break this
+    # parser; keep share names single-word.
+    RAW=$(smbclient -L "//$IP" -A "$CRED" 2>"$SMBERR") || RAW=""
+    SHARES=$(printf '%s\n' "$RAW" |
+        awk '($2 == "Disk" || $2 == "disk") &&
+             $1 !~ /\$$/ && tolower($1) !~ /^(ipc|admin|print)/ {print $1}')
+fi
+
+if [ -z "$SHARES" ]; then
     echo "ERROR: no disk shares found on //$IP." >&2
+    RAW=$(smbclient -L "//$IP" -A "$CRED" 2>/dev/null) || RAW=""
+    if [ -n "$RAW" ]; then
+        echo "--- raw smbclient output (unparsed):" >&2
+        printf '%s\n' "$RAW" | sed 's/^/    /' >&2
+    else
+        echo "  (smbclient returned nothing at all)" >&2
+    fi
+    if [ -s "$SMBERR" ]; then
+        echo "--- smbclient errors:" >&2
+        sed 's/^/    /' "$SMBERR" >&2
+    fi
     echo "  Check: IP reachable? credentials right? Windows: net share lists them?" >&2
     echo "  Firewall: File and Printer Sharing allowed, network profile Private." >&2
+    rm -f "$SMBERR"
     exit 1
 fi
+rm -f "$SMBERR"
 
 mkdir -p "$BASE"
 mounted=0 skipped=0 failed=0
