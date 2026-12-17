@@ -1,4 +1,3 @@
-
 # t2-test.ps1 — automatic T2 test for diskindexer.exe (ENUMERATE mode)
 #
 # Verifies that enumeration is metadata-only: builds a synthetic fixture, runs
@@ -106,7 +105,7 @@ $ignored = @($photos + $clips) | Where-Object { $_.path -match "screenshot|meme|
 Check ($ignored.Count -eq 0) "ignored files absent (png/webp/mkv/txt)"
 
 $uniq = $photos | Where-Object { $_.path -eq "pics\unique.jpg" }
-Check ($uniq -ne $null -and $uniq.size -eq 30) "unique-size file recorded with correct size"
+Check ($uniq -ne $null -and $uniq.size -eq "UNIQUE-PHOTO-DIFFERENT-LENGTH".Length) "unique-size file recorded with correct size"
 
 $norsk = $photos | Where-Object { $_.path -eq "pics\$norskNavn" }
 Check ($norsk -ne $null) "Norwegian filename intact in manifest ($norskNavn)"
