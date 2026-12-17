@@ -137,17 +137,31 @@ scp user@windows-pc:'C:/Manifests/mediatypes.cfg' /srv/manifests/
 
 ## 5. Per disk: mount and pull
 
-Mount each disk's share anywhere under a parent directory, e.g. `/mnt/shares`.
-The share name and mount folder name do **not** matter: the puller identifies
-which share is which disk by fingerprint (sample paths + exact sizes from the
-manifest), so `//windows-pc/OldDiskD` can be mounted as `/mnt/shares/disk1`.
+Easiest: mount **every** share of the Windows PC in one command
+(needs `sudo apt install cifs-utils smbclient`, credentials in `/etc/smb.cred`):
+
+```bash
+sudo ./mount-shares.sh 192.168.x.y            # mounts all shares under /mnt/shares
+```
+
+The script discovers the share list itself, the desktop file manager's network
+window cannot (modern Windows stopped answering legacy browse requests), and
+skips administrative shares (`C$`, `IPC$`). Everything lands read-only under
+`/mnt/shares/<sharename>`. Names don't matter: the puller identifies which
+share is which disk by fingerprint (sample paths + exact sizes from the
+manifest). Unmount afterwards with `sudo umount /mnt/shares/*`.
+
+Manual equivalent for a single share:
 
 ```bash
 sudo mkdir -p /mnt/shares/disk1
-sudo mount -t cifs //windows-pc/OldDiskD /mnt/shares/disk1 \
+sudo mount -t cifs //192.168.x.y/OldDiskD /mnt/shares/disk1 \
   -o credentials=/etc/smb.cred,vers=3.0,uid=$USER,gid=$USER,ro
-# repeat for each disk: disk2, disk3, ...
+```
 
+Then the pull, one command for every mounted disk at once:
+
+```bash
 mkdir -p /mnt/archive            # external exFAT disk, auto-mounted or mount it
 python3 diskpuller.py pull \
   --manifest '/srv/manifests/manifest-*.jsonl' \
@@ -156,9 +170,9 @@ python3 diskpuller.py pull \
   --state /srv/state/copied.jsonl
 ```
 
-One command covers every mounted disk at once. The puller prints the mapping it
-found (`Disk D-4A1B2C3D -> /mnt/shares/disk1`) before copying starts; a disk
-whose share is not mounted is skipped with a clear error, the rest still pull.
+The puller prints the mapping it found (`Disk D-4A1B2C3D -> /mnt/shares/disk1`)
+before copying starts; a disk whose share is not mounted is skipped with a
+clear error, the rest still pull.
 
 What happens:
 
