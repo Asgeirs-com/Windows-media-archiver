@@ -117,6 +117,7 @@ def main():
     Y = b"UNIQUE-PHOTO-DIFFERENT-LENGTH"                  # 29 B unique
     Z = bytes(bytearray(range(256))) * 1200               # 307200 B big dup
     W = b"FAKE-MOV"                                       # 8 B unique clip
+    V = b"OTHER-PHOTO-SAME-NAME-DIFFERENT-BYTES"          # 35 B unique, same NAME as Y
     shaX, shaY, shaZ, shaW = sha(X), sha(Y), sha(Z), sha(W)
 
     wf(os.path.join(shares, "diskA", "pics", "IMG_001.jpg"), X)
@@ -128,6 +129,7 @@ def main():
     wf(os.path.join(shares, "diskB", "pics", "empty2.jpg"), b"")
     wf(os.path.join(shares, "diskB", "backup", "big1.jpg"), Z)
     wf(os.path.join(shares, "diskB", "other", "clip.mov"), W)
+    wf(os.path.join(shares, "diskB", "pics", "unique.jpg"), V)
 
     a_photos = [
         rec("photos", "pics\\IMG_001.jpg", len(X), "sha256:" + shaX, shaX),
@@ -138,6 +140,7 @@ def main():
         rec("photos", "big\\big1.jpg", len(Z), p64(Z), shaZ),
     ]
     b_photos = [
+        rec("photos", "pics\\unique.jpg", len(V), None, None),
         rec("photos", "pics\\empty2.jpg", 0, "sha256:" + EMPTY_SHA, EMPTY_SHA),
         rec("photos", "backup\\big1.jpg", len(Z), p64(Z), shaZ),
     ]
@@ -152,7 +155,7 @@ def main():
     r = run_pull(puller, os.path.join(mans, "manifest-*.jsonl"),
                  shares, archive, state)
     check(r.returncode == 0, "pull exit 0 (stderr: %s)" % r.stderr.strip()[:120])
-    check("copied 5" in r.stderr, "5 winners copied (trio dedup + cross-disk big + empty pair dedup)")
+    check("copied 6" in r.stderr, "6 winners copied (trio dedup + cross-disk big + empty pair + same-name pair)")
 
     got = sorted(os.path.relpath(os.path.join(dp, f), archive)
                  for dp, _, fs in os.walk(archive) for f in fs
@@ -160,6 +163,7 @@ def main():
     want = sorted([
         "photos/2011/2011-07/IMG_001.jpg",
         "photos/2011/2011-07/unique.jpg",
+        "photos/2011/2011-07/unique~2.jpg",
         "photos/2011/2011-07/empty.jpg",
         "photos/2011/2011-07/big1.jpg",
         "clips/2011/2011-07/clip.mov",
@@ -178,7 +182,7 @@ def main():
     check(samename and samename[0][7] == "yes", "same_name=yes for the identical-name cross-disk pair")
 
     st = [json.loads(l) for l in open(state, encoding="utf-8") if l.strip()]
-    check(len(st) == 5, "state file has 5 records")
+    check(len(st) == 6, "state file has 6 records")
     bad = [s for s in st if sha(open(s["dst"], "rb").read()) != s["sha256"]]
     check(not bad, "every state sha256 independently matches the copied bytes")
     check(any(s["fp"] and s["fp"].startswith("p64:") for s in st),
@@ -189,6 +193,24 @@ def main():
                   shares, archive, state)
     check(r2.returncode == 0, "resume pull exit 0")
     check("copied 0" in r2.stderr, "resume copied 0 (all skipped)")
+
+    print("3b. Pull (parallel, 3 threads)")
+    archive3 = os.path.join(root, "archive3")
+    state3 = os.path.join(root, "state3", "copied.jsonl")
+    rT = run_pull(puller, os.path.join(mans, "manifest-*.jsonl"),
+                  shares, archive3, state3, extra=["--threads", "3"])
+    check(rT.returncode == 0, "threaded pull exit 0")
+    check("copied 6" in rT.stderr, "threaded pull copied the same 6 winners")
+    got3 = sorted(os.path.relpath(os.path.join(dp, f), archive3)
+                  for dp, _, fs in os.walk(archive3) for f in fs
+                  if not f.startswith("pull-errors") and f != "duplicates.csv")
+    check(got3 == want, "threaded archive tree identical to sequential")
+    st3 = [json.loads(l) for l in open(state3, encoding="utf-8") if l.strip()]
+    check(len(st3) == 6, "threaded state has 6 records")
+    bad3 = [q for q in st3 if sha(open(q["dst"], "rb").read()) != q["sha256"]]
+    check(not bad3, "threaded: every state sha256 matches copied bytes")
+    parts = [f for dp, _, fs in os.walk(archive3) for f in fs if f.endswith(".part")]
+    check(not parts, "threaded: no .part files left behind")
 
     print("4. Strict gate (unconfirmed probable duplicate)")
     mans2 = os.path.join(root, "manifests-unconfirmed")
@@ -227,7 +249,7 @@ def main():
     check("fp" in cols, "index.db files table has the fp column")
     n_files = con.execute("SELECT COUNT(*) FROM files").fetchone()[0]
     n_dup = con.execute("SELECT COUNT(*) FROM duplicates").fetchone()[0]
-    check(n_files == 5, "index has 5 files")
+    check(n_files == 6, "index has 6 files")
     check(n_dup == 4, "index has 4 duplicate rows")
     mism = 0
     for dst, s256 in con.execute("SELECT dst, sha256 FROM files"):

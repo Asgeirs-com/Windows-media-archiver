@@ -27,11 +27,13 @@ import glob
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 
 CHUNK = 1024 * 1024
 EMPTY_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -215,7 +217,9 @@ def dest_slot(dest, stage, mtime_iso, name):
     stem, ext = os.path.splitext(name)
     candidate = os.path.join(base, name)
     n = 2
-    while os.path.exists(candidate):
+    while os.path.exists(candidate) or os.path.exists(candidate + ".part"):
+        # .part counts as taken too: a parallel worker may have reserved the
+        # name and be streaming into it right now.
         candidate = os.path.join(base, "%s~%d%s" % (stem, n, ext))
         n += 1
     return candidate
@@ -333,7 +337,75 @@ def cmd_pull(args):
             reported.add((dlabel, dr["path"]))
             new_dups += 1
 
+    # Parallel copy with a single state writer. Invariants that make this safe:
+    # - state_f, errors_f and the progress printer are touched ONLY by the
+    #   writer thread (append-only log, same crash semantics as sequential).
+    # - dest_slot is called under a lock and the .part file is created inside
+    #   the same lock, so two workers can never race a filename collision.
+    # - cross-run duplicate checks use the state loaded at startup (static),
+    #   so the producer can apply them without sharing mutable structures.
     copied = skipped = failures = 0
+    nthr = max(1, getattr(args, "threads", 1))
+    task_q = queue.Queue(maxsize=max(8, nthr * 4))
+    res_q = queue.Queue()
+    alloc_lock = threading.Lock()
+    STOP = object()
+
+    def worker():
+        while True:
+            item = task_q.get()
+            if item is STOP:
+                return
+            label, r = item
+            sha = r.get("sha256")
+            fp = r.get("fp")
+            src = src_file(label_dirs[label], r["path"])
+            name = r["path"].split("\\")[-1]
+            with alloc_lock:
+                dst = dest_slot(args.dest, r["stage"], r.get("mtime"), name)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with open(dst + ".part", "wb"):
+                    pass   # reserve the name against parallel collisions
+            try:
+                got_sha = copy_verified(src, dst, r["size"], sha, r.get("mtime"))
+                res_q.put(("ok", {"disk": label, "src": r["path"], "dst": dst,
+                                  "sha256": got_sha, "fp": fp, "size": r["size"],
+                                  "mtime": r.get("mtime"), "stage": r["stage"],
+                                  "ext": r["ext"]}))
+            except Exception as e:
+                res_q.put(("err", label, r["path"], dst, str(e)))
+
+    def writer():
+        nonlocal copied, failures
+        while True:
+            item = res_q.get()
+            if item is STOP:
+                return
+            if item[0] == "ok":
+                state_f.write(json.dumps(item[1], ensure_ascii=False) + "\n")
+                state_f.flush()
+                copied += 1
+                if copied % 200 == 0:
+                    err("  copied %d files ..." % copied)
+            else:
+                _, label, src_path, dst, msg = item
+                part = dst + ".part"
+                if os.path.exists(part):
+                    os.unlink(part)
+                failures += 1
+                if errors_f is None:
+                    errors_f = open(errors_path, "a", encoding="utf-8")
+                errors_f.write(json.dumps({"disk": label, "src": src_path, "err": msg},
+                                          ensure_ascii=False) + "\n")
+                errors_f.flush()
+                err("FAIL: %s :: %s" % (src_path, msg))
+
+    threads = [threading.Thread(target=worker) for _ in range(nthr)]
+    wthread = threading.Thread(target=writer)
+    for t in threads:
+        t.start()
+    wthread.start()
+
     for label, r in to_pull:
         if (label, r["path"]) in already:
             skipped += 1
@@ -347,31 +419,14 @@ def cmd_pull(args):
                 csv.writer(cf).writerow(["(pulled-earlier)", "", label, r["path"], r["size"],
                                          sha or "", "", ""])
             continue
-        src = src_file(label_dirs[label], r["path"])
-        name = r["path"].split("\\")[-1]
-        dst = dest_slot(args.dest, r["stage"], r.get("mtime"), name)
-        try:
-            got_sha = copy_verified(src, dst, r["size"], sha, r.get("mtime"))
-            rec = {"disk": label, "src": r["path"], "dst": dst, "sha256": got_sha,
-                   "fp": fp, "size": r["size"], "mtime": r.get("mtime"),
-                   "stage": r["stage"], "ext": r["ext"]}
-            state_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            state_f.flush()
-            copied += 1
-            if copied % 200 == 0:
-                err("  copied %d files ..." % copied)
-        except Exception as e:
-            part = dst + ".part"
-            if os.path.exists(part):
-                os.unlink(part)
-            failures += 1
-            if errors_f is None:
-                errors_f = open(errors_path, "a", encoding="utf-8")
-            errors_f.write(json.dumps({"disk": label, "src": r["path"], "err": str(e)},
-                                      ensure_ascii=False) + "\n")
-            errors_f.flush()
-            err("FAIL: %s :: %s" % (r["path"], e))
+        task_q.put((label, r))
 
+    for _ in threads:
+        task_q.put(STOP)
+    for t in threads:
+        t.join()
+    res_q.put(STOP)
+    wthread.join()
     state_f.close()
     if errors_f:
         errors_f.close()
@@ -569,6 +624,8 @@ def main():
                    help="directory containing the mounted Windows share(s); each disk is matched to its share by fingerprint")
     p.add_argument("--dest", required=True, help="destination root on the external disk")
     p.add_argument("--state", default="copied.jsonl", help="append-only state file (resume log)")
+    p.add_argument("--threads", type=int, default=1,
+                    help="parallel copy workers (measure with bench-pull.py first; 4 is a good default on wired gigabit)")
     p.add_argument("--allow-unconfirmed", action="store_true",
                    help="proceed even if some duplicate groups lack full-hash confirmation (marked fp-only)")
 
