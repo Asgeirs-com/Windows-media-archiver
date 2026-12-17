@@ -1,6 +1,7 @@
 
-#!/usr/bin/env bash
+#!/bin/sh
 # mount-shares.sh - mount every disk share of the Windows PC in one go.
+# Written in strict POSIX sh: runs under sh, dash and bash alike.
 #
 # Usage:   sudo ./mount-shares.sh <windows-ip> [mount-base]
 # Example: sudo ./mount-shares.sh 192.168.1.50
@@ -19,7 +20,7 @@
 #
 # Unmount everything afterwards:  sudo umount /mnt/shares/*
 
-set -euo pipefail
+set -eu
 
 IP="${1:?usage: sudo $0 <windows-ip> [mount-base]}"
 BASE="${2:-/mnt/shares}"
@@ -31,19 +32,19 @@ command -v smbclient >/dev/null || { echo "ERROR: smbclient missing (apt install
 command -v mount.cifs >/dev/null || { echo "ERROR: cifs-utils missing (apt install cifs-utils)" >&2; exit 1; }
 
 echo "Listing shares on //$IP ..."
-mapfile -t SHARES < <(smbclient -L "//$IP" -A "$CRED" -N -g 2>/dev/null \
-    | awk -F'|' '$1=="Disk" && $2 !~ /\$$/ && tolower($2) !~ /^(ipc|admin|print)/ {print $2}')
+SHARES=$(smbclient -L "//$IP" -A "$CRED" -N -g 2>/dev/null |
+    awk -F'|' '$1=="Disk" && $2 !~ /\$$/ && tolower($2) !~ /^(ipc|admin|print)/ {print $2}')
 
-[ "${#SHARES[@]}" -gt 0 ] || {
+if [ -z "$SHARES" ]; then
     echo "ERROR: no disk shares found on //$IP." >&2
     echo "  Check: IP reachable? credentials right? Windows: net share lists them?" >&2
     echo "  Firewall: File and Printer Sharing allowed, network profile Private." >&2
     exit 1
-}
+fi
 
 mkdir -p "$BASE"
 mounted=0 skipped=0 failed=0
-for s in "${SHARES[@]}"; do
+while IFS= read -r s; do
     dir="$BASE/$s"
     mkdir -p "$dir"
     if findmnt "$dir" >/dev/null 2>&1; then
@@ -59,7 +60,9 @@ for s in "${SHARES[@]}"; do
         echo "  $s -> FAILED (hint: very old servers need vers=2.1; check share permissions)" >&2
         failed=$((failed+1))
     fi
-done
+done <<EOF
+$SHARES
+EOF
 
 echo "Mounted $mounted new, $skipped already up, $failed failed - all under $BASE."
 echo "Pull with:"

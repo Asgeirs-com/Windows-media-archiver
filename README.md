@@ -11,7 +11,7 @@ three-tier dedup, verified transfers, EXIF-date organization, and a SQLite index
 | [mediatypes.cfg](mediatypes.cfg) | What gets indexed (stages + extensions). Edit here, deploy to both machines |
 | [indexer/diskindexer.cs](indexer/diskindexer.cs) | Windows indexer: enumerate per disk + `--resolve` global dedup pass (parallel, two-stage fingerprints, per-disk ETA) |
 | [puller/diskpuller.py](puller/diskpuller.py) | Linux puller + finalizer (Python 3.8+, standard library only) |
-| [puller/mount-shares.sh](puller/mount-shares.sh) | Mount every Windows share in one command (discovers the list itself) |
+| [puller/mount-shares.sh](puller/mount-shares.sh) | Mount every Windows share in one command (POSIX sh, runs under sh/dash/bash) |
 | [tests/t2-test.ps1](tests/t2-test.ps1) | Automatic T2: enumerate-mode contract (asserts build version) |
 | [tests/t3-test.ps1](tests/t3-test.ps1) | Automatic T3: resolve-mode contract, two disks + pending case |
 
