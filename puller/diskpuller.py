@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 """diskpuller.py — Linux-side puller for the Windows media disk migration.
 
@@ -304,7 +303,8 @@ def cmd_pull(args):
     os.makedirs(args.dest, exist_ok=True)
     os.makedirs(os.path.dirname(args.state) or ".", exist_ok=True)
     state_f = open(args.state, "a", encoding="utf-8")
-    errors_f = open(os.path.join(args.dest, "pull-errors.jsonl"), "a", encoding="utf-8")
+    errors_path = os.path.join(args.dest, "pull-errors.jsonl")
+    errors_f = None   # created lazily: a pull with no failures leaves no error file
 
     # Duplicates report: which paths lost, and to which winner. same_name and
     # confirmed are REVIEW SIGNALS for the human; neither is a matching criterion.
@@ -364,13 +364,16 @@ def cmd_pull(args):
             if os.path.exists(part):
                 os.unlink(part)
             failures += 1
+            if errors_f is None:
+                errors_f = open(errors_path, "a", encoding="utf-8")
             errors_f.write(json.dumps({"disk": label, "src": r["path"], "err": str(e)},
                                       ensure_ascii=False) + "\n")
             errors_f.flush()
             err("FAIL: %s :: %s" % (r["path"], e))
 
     state_f.close()
-    errors_f.close()
+    if errors_f:
+        errors_f.close()
     err("Pull finished: copied %d, skipped (already present) %d, failed %d, duplicates recorded %d."
         % (copied, skipped, failures, new_dups))
     if failures:

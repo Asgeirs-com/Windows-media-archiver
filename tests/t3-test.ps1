@@ -1,4 +1,3 @@
-
 # t3-test.ps1 — automatic T3 test for diskindexer.exe (RESOLVE mode)
 #
 # Builds TWO synthetic disks with known duplicates (small trio + a >128KB
@@ -75,8 +74,9 @@ for ($i = 0; $i -lt $big.Length; $i++) { $big[$i] = $i % 256 }
 
 # ---------------------------------------------------------------- enumerate both
 Write-Host "2. Enumerating both disks ..."
-$null = (& $exe $RootA $Out $LabelA 2>&1 | Out-String)
+$enumA = (& $exe $RootA $Out $LabelA 2>&1 | Out-String)
 Check ($LASTEXITCODE -eq 0) "enumerate disk A exit 0"
+Check ($enumA -match "diskindexer 1\.3") "exe is the expected build (1.3)"
 $null = (& $exe $RootB $Out $LabelB 2>&1 | Out-String)
 Check ($LASTEXITCODE -eq 0) "enumerate disk B exit 0"
 
@@ -87,6 +87,7 @@ Write-Host $resolve1
 Check ($LASTEXITCODE -eq 0) "resolve exit 0 (nothing pending)"
 Check ($resolve1 -match "Duplicate groups: 3") "3 duplicate groups found (trio, big pair, empty pair)"
 Check ($resolve1 -match "share identical names") "name-match statistic printed"
+Check (-not (Test-Path (Join-Path $Out "resolve-errors.txt"))) "no resolve-errors file created (clean run)"
 
 # ---------------------------------------------------------------- verify manifests
 Write-Host "4. Verifying resolved manifests ..."

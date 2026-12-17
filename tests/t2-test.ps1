@@ -70,6 +70,7 @@ Write-Host "2. Running indexer (enumerate only) ..."
 $run1 = (& $exe $Root $Out $Label 2>&1 | Out-String)
 Write-Host $run1
 Check ($LASTEXITCODE -eq 0) "indexer exit code 0"
+Check ($run1 -match "diskindexer 1\.3") "exe is the expected build (1.3): if this fails, recompile from the current source"
 Check ($run1 -match "Metadata only") "console says no files were read"
 
 # ---------------------------------------------------------------- verify
@@ -110,7 +111,7 @@ Check ($uniq -ne $null -and $uniq.size -eq "UNIQUE-PHOTO-DIFFERENT-LENGTH".Lengt
 $norsk = $photos | Where-Object { $_.path -eq "pics\$norskNavn" }
 Check ($norsk -ne $null) "Norwegian filename intact in manifest ($norskNavn)"
 
-Check ((Test-Path $errPath) -and ((Get-Item $errPath).Length -eq 0)) "errors file exists and is empty"
+Check (-not (Test-Path $errPath)) "no errors file created (clean run: absence is the signal)"
 
 # ---------------------------------------------------------------- summary
 Write-Host ""

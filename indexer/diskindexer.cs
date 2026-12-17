@@ -1,4 +1,3 @@
-
 // diskindexer.cs — Windows-side media disk indexer (config-driven stages).
 //
 // Two modes:
@@ -77,7 +76,8 @@ namespace DiskIndexer
         static readonly HashSet<string> SkipDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "$RECYCLE.BIN", "System Volume Information", "Windows", "Program Files",
-            "Program Files (x86)", "ProgramData", "AppData", "Windows.old", "$WinREAgent"
+            "Program Files (x86)", "ProgramData", "AppData", "Windows.old", "$WinREAgent",
+            "Config.Msi", "PerfLogs", "defaultuser0", "MSOCache", "OneDriveTemp"
         };
         // SHA-256 of zero bytes: all empty files are trivially identical, never read them.
         const string EmptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -126,8 +126,12 @@ namespace DiskIndexer
         const int ERROR_NO_MORE_FILES = 18;
         #endregion
 
+        // Bump on every behavior change; tests assert this so exe/test skew is caught.
+        const string Version = "1.3 (2026-12-17)";
+
         static int Main(string[] args)
         {
+            Console.WriteLine("diskindexer " + Version);
             // ---- resolve mode: global dedup resolution across all manifests ----
             if (args.Length >= 1 && args[0] == "--resolve")
             {
@@ -237,11 +241,17 @@ namespace DiskIndexer
                 Console.WriteLine("  " + manifest);
             }
 
-            // BOM-free UTF-8 (project convention): an empty error file must be
-            // truly 0 bytes, not a 3-byte UTF-8 BOM. Found by test T2.
-            using (StreamWriter w = new StreamWriter(errorPath, false, new UTF8Encoding(false)))
+            // Only produce an errors file when there ARE errors: its absence is
+            // the clean-run signal. A stale file from an earlier run is deleted
+            // so it can never masquerade as a current problem. BOM-free UTF-8.
+            if (_errors.Count > 0)
             {
-                foreach (string e in _errors) w.WriteLine(e);
+                using (StreamWriter w = new StreamWriter(errorPath, false, new UTF8Encoding(false)))
+                    foreach (string e in _errors) w.WriteLine(e);
+            }
+            else if (File.Exists(errorPath))
+            {
+                File.Delete(errorPath);
             }
 
             if (_abort)
@@ -529,8 +539,16 @@ namespace DiskIndexer
                 rewritten++;
             }
 
-            using (StreamWriter w = new StreamWriter(Path.Combine(dir, "resolve-errors.txt"), false, new UTF8Encoding(false)))
-                foreach (string e in _errors) w.WriteLine(e);
+            string resolveErr = Path.Combine(dir, "resolve-errors.txt");
+            if (_errors.Count > 0)
+            {
+                using (StreamWriter w = new StreamWriter(resolveErr, false, new UTF8Encoding(false)))
+                    foreach (string e in _errors) w.WriteLine(e);
+            }
+            else if (File.Exists(resolveErr))
+            {
+                File.Delete(resolveErr);   // stale errors from an earlier resolve
+            }
 
             if (pending > 0) Console.WriteLine("PENDING: {0} candidates on detached disks. Attach them and re-run --resolve.", pending);
             if (unconfirmed > 0) Console.WriteLine("WARNING: {0} duplicate group(s) not content-confirmed. The puller will refuse until they are resolved (attach disks, re-run).", unconfirmed);
