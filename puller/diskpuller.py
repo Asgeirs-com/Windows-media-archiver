@@ -356,10 +356,10 @@ def cmd_pull(args):
             item = task_q.get()
             if item is STOP:
                 return
-            label, r = item
+            label, r, read_label, read_path = item
             sha = r.get("sha256")
             fp = r.get("fp")
-            src = src_file(label_dirs[label], r["path"])
+            src = src_file(label_dirs[read_label], read_path)
             name = r["path"].split("\\")[-1]
             with alloc_lock:
                 dst = dest_slot(args.dest, r["stage"], r.get("mtime"), name)
@@ -368,10 +368,17 @@ def cmd_pull(args):
                     pass   # reserve the name against parallel collisions
             try:
                 got_sha = copy_verified(src, dst, r["size"], sha, r.get("mtime"))
-                res_q.put(("ok", {"disk": label, "src": r["path"], "dst": dst,
-                                  "sha256": got_sha, "fp": fp, "size": r["size"],
-                                  "mtime": r.get("mtime"), "stage": r["stage"],
-                                  "ext": r["ext"]}))
+                rec = {"disk": label, "src": r["path"], "dst": dst,
+                       "sha256": got_sha, "fp": fp, "size": r["size"],
+                       "mtime": r.get("mtime"), "stage": r["stage"],
+                       "ext": r["ext"]}
+                if read_label != label:
+                    # read from a faster disk; state keeps the winner's
+                    # provenance (disk/src) and records where the bytes
+                    # actually came from for audit
+                    rec["alt_disk"] = read_label
+                    rec["alt_src"] = read_path
+                res_q.put(("ok", rec))
             except Exception as e:
                 res_q.put(("err", label, r["path"], dst, str(e)))
 
@@ -406,6 +413,14 @@ def cmd_pull(args):
         t.start()
     wthread.start()
 
+    prefer = [d for d in args.prefer_disk if d in label_dirs]
+    if args.prefer_disk and not prefer:
+        err("WARN: none of the --prefer-disk labels match mounted disks; ignoring.")
+    winner_alt = {}
+    for (wlabel, wr), (dlabel, dr), confirmed in dup_pairs:
+        winner_alt.setdefault((wlabel, wr["path"]), []).append((dlabel, dr))
+    alt_reads = 0
+
     for label, r in to_pull:
         if (label, r["path"]) in already:
             skipped += 1
@@ -419,7 +434,22 @@ def cmd_pull(args):
                 csv.writer(cf).writerow(["(pulled-earlier)", "", label, r["path"], r["size"],
                                          sha or "", "", ""])
             continue
-        task_q.put((label, r))
+        read_label, read_path = label, r["path"]
+        if prefer:
+            alts = winner_alt.get((label, r["path"]))
+            if alts:
+                for plabel in prefer:
+                    if plabel == label:
+                        break
+                    for dlabel, dr in alts:
+                        if dlabel == plabel:
+                            read_label, read_path = dlabel, dr["path"]
+                            break
+                    if read_label != label:
+                        break
+        if read_label != label:
+            alt_reads += 1
+        task_q.put((label, r, read_label, read_path))
 
     for _ in threads:
         task_q.put(STOP)
@@ -432,6 +462,9 @@ def cmd_pull(args):
         errors_f.close()
     err("Pull finished: copied %d, skipped (already present) %d, failed %d, duplicates recorded %d."
         % (copied, skipped, failures, new_dups))
+    if alt_reads:
+        err("  %d winners were read from a preferred (faster) disk; provenance kept, alt source in state."
+            % alt_reads)
     if failures:
         err("Failures are listed in pull-errors.jsonl under the destination root.")
     return 1 if failures else 0
@@ -626,6 +659,8 @@ def main():
     p.add_argument("--state", default="copied.jsonl", help="append-only state file (resume log)")
     p.add_argument("--threads", type=int, default=1,
                     help="parallel copy workers (measure with bench-pull.py first; 4 is a good default on wired gigabit)")
+    p.add_argument("--prefer-disk", action="append", default=[], dest="prefer_disk",
+                    help="disk labels in preference order (repeatable). When an identical copy of a winner lives on a preferred disk, read it from there instead (content is verified by hash against the manifest, so the archive result is identical)")
     p.add_argument("--allow-unconfirmed", action="store_true",
                    help="proceed even if some duplicate groups lack full-hash confirmation (marked fp-only)")
 

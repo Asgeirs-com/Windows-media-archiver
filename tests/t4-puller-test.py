@@ -212,6 +212,21 @@ def main():
     parts = [f for dp, _, fs in os.walk(archive3) for f in fs if f.endswith(".part")]
     check(not parts, "threaded: no .part files left behind")
 
+    print("3c. Pull (--prefer-disk: read cross-disk winners from the preferred disk)")
+    archive4 = os.path.join(root, "archive4")
+    state4 = os.path.join(root, "state4", "copied.jsonl")
+    rP = run_pull(puller, os.path.join(mans, "manifest-*.jsonl"),
+                  shares, archive4, state4, extra=["--prefer-disk", B])
+    check(rP.returncode == 0, "prefer-disk pull exit 0")
+    check("copied 6" in rP.stderr, "prefer-disk pull copied the same 6 winners")
+    st4 = [json.loads(l) for l in open(state4, encoding="utf-8") if l.strip()]
+    alts = [q for q in st4 if q.get("alt_disk") == B]
+    check(len(alts) == 2, "both cross-disk winners read from the preferred disk")
+    check({q["src"] for q in alts} == {"big\\big1.jpg", "pics\\empty.jpg"},
+          "state keeps the winner's provenance (src/disk), alt in alt_src")
+    bad4 = [q for q in st4 if sha(open(q["dst"], "rb").read()) != q["sha256"]]
+    check(not bad4, "prefer-disk: every copied file still hash-verified against the manifest")
+
     print("4. Strict gate (unconfirmed probable duplicate)")
     mans2 = os.path.join(root, "manifests-unconfirmed")
     os.makedirs(mans2)

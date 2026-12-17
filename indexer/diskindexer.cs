@@ -76,6 +76,7 @@ namespace DiskIndexer
         static readonly List<string> _errors = new List<string>();
         static long _bytesHashed = 0;
         static volatile bool _abort = false;
+        static bool _noConfirm = false;   // --resolve --no-confirm: skip stage 3, ship fp-only manifests
         static object _printLock = new object();
         static object _errLock = new object();
 
@@ -137,7 +138,7 @@ namespace DiskIndexer
         #endregion
 
         // Bump on every behavior change; tests assert this so exe/test skew is caught.
-        const string Version = "1.5 (2026-12-17)";
+        const string Version = "1.6 (2026-12-17)";
 
         static int Main(string[] args)
         {
@@ -147,9 +148,10 @@ namespace DiskIndexer
             {
                 if (args.Length < 2)
                 {
-                    Console.WriteLine("usage: diskindexer.exe --resolve <manifestsDir>");
+                    Console.WriteLine("usage: diskindexer.exe --resolve <manifestsDir> [--no-confirm]");
                     return 2;
                 }
+                _noConfirm = args.Length >= 3 && args[2] == "--no-confirm";
                 return ResolveMain(args[1]);
             }
 
@@ -497,20 +499,28 @@ namespace DiskIndexer
                 foreach (RRef c in kv.Value) est += c.R.Size;
                 est3[kv.Key] = est;
             }
-            phaseClock.Restart();
-            foreach (KeyValuePair<string, List<RRef>> kv in needFullMap)
+            if (_noConfirm)
             {
-                if (_abort) break;
-                string label = kv.Key;
-                List<RRef> list = kv.Value;
-                long est = est3[label];
-                Thread t = new Thread(delegate() { FullHashStage(dir, label, list, est); });
-                t.Start();
-                workers.Add(t);
+                P("Stage 3 SKIPPED (--no-confirm): groups stay probable (p64 fingerprints only).");
+                P("The puller will require --allow-unconfirmed to pull these groups.");
             }
-            foreach (Thread t in workers) t.Join();
-            P(string.Format("Stage 3 complete: {0:0.0} GB read in {1:0.0} min.", _bytesHashed / 1073741824.0,
-                phaseClock.Elapsed.TotalMinutes));
+            else
+            {
+                phaseClock.Restart();
+                foreach (KeyValuePair<string, List<RRef>> kv in needFullMap)
+                {
+                    if (_abort) break;
+                    string label = kv.Key;
+                    List<RRef> list = kv.Value;
+                    long est = est3[label];
+                    Thread t = new Thread(delegate() { FullHashStage(dir, label, list, est); });
+                    t.Start();
+                    workers.Add(t);
+                }
+                foreach (Thread t in workers) t.Join();
+                P(string.Format("Stage 3 complete: {0:0.0} GB read in {1:0.0} min.", _bytesHashed / 1073741824.0,
+                    phaseClock.Elapsed.TotalMinutes));
+            }
 
             // ---------- duplicate statistics (name is a REPORT signal, never a criterion) ----------
             long dupGroups = 0, dupFiles = 0, sameNameGroups = 0, unconfirmed = 0;

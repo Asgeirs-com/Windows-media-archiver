@@ -171,10 +171,26 @@ python3 puller/bench-pull.py --src-root /mnt/shares --dest /mnt/archive \
 source is read-only. Note: resolve's stage-A rate is seek-bound and NOT a
 copy estimate - only this measurement is.)
 
+Two optional resolve modes worth knowing:
+
+- Fingerprint-only (skip stage 3 entirely, no full-hash confirmation):
+  `diskindexer.exe --resolve C:\Manifests --no-confirm` - manifests ship
+  with p64 fingerprints, and the pull then requires `--allow-unconfirmed`.
+  Stage 3 is the corruption census (it catches copies that disagree); skipping
+  it trades that one-time check for roughly a day of hashing time.
+- Ctrl+C during stage 3 is safe and achieves the same state: resolve stops
+  after the current file, rewrites manifests with everything confirmed so far,
+  and exits with "Unconfirmed: N groups" (exit code 1 is expected, not an error).
+
 Then the pull, one command for every mounted disk at once. Thread count is
 rig-dependent: this project's rig measured 100 files/min at --threads 4 and
 150 files/min at --threads 8 (near-linear to 4, +50% from 4 to 8). Measure
-yours with bench-pull.py before the big pull:
+yours with bench-pull.py before the big pull. If one disk reads much faster
+than the others, add `--prefer-disk <label>` (repeatable, in order): winners
+that have an identical copy on a preferred disk are read from there instead -
+the archive result is identical (verified against the manifest hash), the
+winner's provenance is kept, and the actual read source is recorded in the
+state file (alt_disk/alt_src):
 
 ```bash
 mkdir -p /mnt/archive            # external exFAT disk, auto-mounted or mount it
