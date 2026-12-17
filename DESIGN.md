@@ -114,6 +114,14 @@ duplicate pattern, so filenames cannot participate in matching. Cross-disk
 duplicates (content pulled by an earlier run) are recorded with winner
 `(pulled-earlier)`.
 
+**Provenance export** (`provenance.csv`, written by finalize):
+`dst, disk, src, stage, sha256` - one row per archived file, mapping the
+archive location back to the original disk and full source path. Winner
+provenance lives in `index.db` (`files.src`, `files.disk`) too; the CSV exists
+because original FOLDER names often carry family context ("Sommer 2009
+Hvaler", "Mors kamera") that no EXIF field contains, and it must stay
+retrievable without opening a SQLite shell.
+
 **Index** (`index.db`, SQLite, kept off exFAT):
 
 ```sql
@@ -279,6 +287,10 @@ diskindexer.exe --resolve C:\T3out
   reported pending, its records untouched; a re-run reuses fingerprints.
 
 ### T3b — Puller on synthetic manifests (Linux)
+
+Automated: `python3 tests/t4-puller-test.py` (builds its own fake shares
+and manifests, runs pull/resume/strict-gate/allow-unconfirmed/finalize,
+22 checks). Manual equivalent:
 
 Build a fake share and manifests (dup pair in photos, dup pair in clips, two
 unique archives, a `screenshot.png` in the source that the manifest correctly

@@ -9,15 +9,16 @@ three-tier dedup, verified transfers, EXIF-date organization, and a SQLite index
 | [DESIGN.md](DESIGN.md) | Architecture, data contracts, design rationale, test procedures (T1-T7) |
 | [RUNBOOK.md](RUNBOOK.md) | Step-by-step operation, Windows and Linux |
 | [mediatypes.cfg](mediatypes.cfg) | What gets indexed (stages + extensions). Edit here, deploy to both machines |
-| [indexer/diskindexer.cs](indexer/diskindexer.cs) | Windows indexer: enumerate per disk + `--resolve` global dedup pass (build 1.5: parallel, two-stage fingerprints, per-disk ETA) |
+| [indexer/diskindexer.cs](indexer/diskindexer.cs) | Windows indexer: enumerate per disk + `--resolve` global dedup pass (build 1.5) |
 | [puller/diskpuller.py](puller/diskpuller.py) | Linux puller + finalizer (Python 3.8+, standard library only) |
-| [puller/mount-shares.sh](puller/mount-shares.sh) | Mount every Windows share in one command (POSIX sh; no -N; discovery fallback) |
-| [tests/t2-test.ps1](tests/t2-test.ps1) | Automatic T2: enumerate-mode contract (asserts build version) |
-| [tests/t3-test.ps1](tests/t3-test.ps1) | Automatic T3: resolve-mode contract, two disks + pending case |
+| [puller/mount-shares.sh](puller/mount-shares.sh) | Mount every Windows share in one command (POSIX sh) |
+| [tests/t2-test.ps1](tests/t2-test.ps1) | T2: enumerate-mode contract, Windows (asserts build version) |
+| [tests/t3-test.ps1](tests/t3-test.ps1) | T3: resolve-mode contract, Windows (two disks + pending case) |
+| [tests/t4-puller-test.py](tests/t4-puller-test.py) | T4: full puller suite, Linux (pull/resume/strict-gate/finalize, 24 checks) |
 
 **Pipeline:** enumerate each disk on Windows -> `--resolve` once with all disks
 attached -> mount all shares with mount-shares.sh -> pull unique files over
 read-only SMB with inline verification -> finalize on Linux into EXIF-date
-folders + `index.db` + `duplicates.csv`.
+folders + `index.db` + `duplicates.csv` + `provenance.csv`.
 
 **Current build: diskindexer 1.5 (2026-12-17).**

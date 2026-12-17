@@ -532,6 +532,18 @@ def cmd_finalize(args):
         db.executemany("INSERT INTO duplicates VALUES (?,?,?,?,?,?,?,?)", dup_rows)
     db.commit()
 
+    # human-friendly provenance: every archived file with its original disk
+    # and full source path. Folder names often carry family context
+    # ("Sommer 2009 Hvaler", "Mors kamera") that no EXIF field contains;
+    # this CSV keeps it retrievable without opening a SQLite shell.
+    prov_csv = os.path.join(args.dest, "provenance.csv")
+    with open(prov_csv, "w", newline="", encoding="utf-8") as pf:
+        w = csv.writer(pf)
+        w.writerow(["dst", "disk", "src", "stage", "sha256"])
+        for row in rows:
+            w.writerow([row[0], row[7], row[6], row[1], row[4]])
+    err("Wrote %s (%d provenance rows)." % (prov_csv, len(rows)))
+
     n_files = len(rows)
     n_dup = db.execute("SELECT COUNT(*) FROM duplicates").fetchone()[0]
     by_stage = {}
