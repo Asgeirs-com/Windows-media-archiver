@@ -182,8 +182,12 @@ python3 diskpuller.py pull \
   --manifest '/srv/manifests/manifest-*.jsonl' \
   --src-root /mnt/shares \
   --dest /mnt/archive \
-  --state /srv/state/copied.jsonl
+  --state /srv/state/copied.jsonl \
+  --threads 8
 ```
+
+(`--threads` defaults to 1 = the old sequential behaviour. The 8 above is this
+project's measured optimum; find yours with bench-pull.py as shown.)
 
 The puller prints the mapping it found (`Disk D-4A1B2C3D -> /mnt/shares/disk1`)
 before copying starts; a disk whose share is not mounted is skipped with a
