@@ -1,3 +1,4 @@
+
 // diskindexer.cs — Windows-side media disk indexer (config-driven stages).
 //
 // Two modes:
@@ -9,11 +10,14 @@
 //   2. Resolve:    diskindexer.exe --resolve C:\Manifests
 //      Global dedup resolution across ALL enumerated disks (attach them first):
 //        tier 1: finds global size collisions across every manifest
-//        tier 2: fingerprints ONLY those colliders: 128KB (head 64KB + tail 64KB).
-//                Files <= 128KB get their full SHA-256 for free (reading them
-//                whole IS the full hash).
+//        tier 2, stage A: a 16KB head fingerprint of every collider (ONE seek per
+//                file; files <= 16KB get their full SHA-256 for free). Disks are
+//                fingerprinted in PARALLEL: one worker thread per disk, since
+//                each disk is an independent spindle.
+//        tier 2, stage B: a 128KB head+tail fingerprint, only for files whose
+//                (size + head) still collides with another file.
 //        tier 3: full SHA-256, but only for files whose (size + fingerprint)
-//                still collides with another file => probable duplicates only.
+//                still collides => probable duplicates only.
 //      Rewrites manifests with fp/sha256 filled in and prints per-disk dup stats.
 //      Interrupt-safe: progress appended to resume-<label>.tsv; re-run to continue.
 //
@@ -42,6 +46,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 namespace DiskIndexer
 {
@@ -71,6 +76,11 @@ namespace DiskIndexer
         static readonly List<string> _errors = new List<string>();
         static long _bytesHashed = 0;
         static volatile bool _abort = false;
+        static object _printLock = new object();
+        static object _errLock = new object();
+
+        static void P(string s) { lock (_printLock) Console.WriteLine(s); }   // thread-safe console
+        static void E(string s) { lock (_errLock) _errors.Add(s); }           // thread-safe error list
 
         // Skipped anywhere in the tree (system junk / app data, not user media).
         static readonly HashSet<string> SkipDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -127,7 +137,7 @@ namespace DiskIndexer
         #endregion
 
         // Bump on every behavior change; tests assert this so exe/test skew is caught.
-        const string Version = "1.3 (2026-12-17)";
+        const string Version = "1.4 (2026-12-17)";
 
         static int Main(string[] args)
         {
@@ -365,77 +375,29 @@ namespace DiskIndexer
                 g.Add(c);
             }
 
-            // ---------- tier 2: fingerprint colliders, per attached disk ----------
-            Dictionary<string, Dictionary<string, string>> resumeDone =
-                new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
-            Dictionary<string, StreamWriter> resumeWriters =
-                new Dictionary<string, StreamWriter>(StringComparer.Ordinal);
-            List<string> attached = new List<string>();
-            Stopwatch clock = Stopwatch.StartNew();
-            long pending = 0;
+            // ---------- tier 2, stage A: head fingerprints, ONE WORKER PER DISK ----------
+            // Each disk is an independent spindle: working all disks concurrently is
+            // bounded by the slowest disk, not the sum of all. Records belong to
+            // exactly one label, so workers never share data.
+            // Stage A reads only 16KB per file (files <= 16KB are fully hashed by the
+            // same read); only (size + head) collisions pay for a tail read in stage B.
+            _pending = 0;
+            List<Thread> workers = new List<Thread>();
             foreach (KeyValuePair<string, List<RRef>> kv in byLabel)
             {
                 if (_abort) break;
                 string label = kv.Key;
-                string root = kv.Value[0].M.Root;
-                if (root == null || !DiskAttached(root, kv.Value))
-                {
-                    Console.WriteLine("Disk {0}: not attached (or sample check failed) - {1} candidates pending. Attach it and re-run --resolve.", label, kv.Value.Count);
-                    pending += kv.Value.Count;
-                    continue;
-                }
-                attached.Add(label);
-                Dictionary<string, string> done = LoadResume(Path.Combine(dir, "resume-" + label + ".tsv"));
-                resumeDone[label] = done;
-                StreamWriter rw = new StreamWriter(Path.Combine(dir, "resume-" + label + ".tsv"), true, new UTF8Encoding(false));
-                rw.AutoFlush = true;   // survive crashes: every result lands on disk immediately
-                resumeWriters[label] = rw;
-                int reused = 0, fresh = 0, failed = 0;
-                foreach (RRef c in kv.Value)
-                {
-                    if (_abort) break;
-                    Rec r = c.R;
-                    if (r.Size == 0)
-                    {
-                        // all empty files are trivially identical, never read them
-                        r.Sha256 = EmptySha256;
-                        r.Fp = "sha256:" + EmptySha256;
-                        continue;
-                    }
-                    if (r.Fp != null) { reused++; continue; }   // manifest already resolved by an earlier pass
-                    string prev;
-                    if (done.TryGetValue(r.RelPath, out prev) && prev.Length > 0)
-                    {
-                        ApplyResumeValue(r, prev);
-                        reused++;
-                        continue;
-                    }
-                    string err;
-                    string fp = FingerprintFile(root, r.RelPath, r.Size, out err);
-                    if (fp != null)
-                    {
-                        r.Fp = fp;
-                        if (fp.StartsWith("sha256:")) r.Sha256 = fp.Substring(7);
-                        rw.Write(EscapeTsv(r.RelPath)); rw.Write('\t'); rw.WriteLine(fp);
-                        fresh++;
-                    }
-                    else
-                    {
-                        r.Err = err;
-                        failed++;
-                        _errors.Add("FINGERPRINT " + label + " " + r.RelPath + " :: " + err);
-                    }
-                    if (clock.ElapsedMilliseconds >= 15000)
-                    {
-                        Console.WriteLine("      {0}: fingerprinted {1}/{2} candidates ({3:0.0} GB read) ...",
-                            label, reused + fresh, kv.Value.Count, _bytesHashed / 1073741824.0);
-                        clock.Restart();
-                    }
-                }
-                Console.WriteLine("Disk {0}: fingerprinted {1} candidates (reused {2}), failed {3}.", label, fresh, reused, failed);
+                List<RRef> list = kv.Value;
+                Thread t = new Thread(delegate() { FingerprintStageA(dir, label, list); });
+                t.Start();
+                workers.Add(t);
             }
+            foreach (Thread t in workers) t.Join();
+            workers.Clear();
+            long pending = Interlocked.Read(ref _pending);
+            P(string.Format("Stage A complete: {0:0.0} GB of head reads across all disks.", _bytesHashed / 1073741824.0));
 
-            // ---------- tier 3: full hash for probable duplicates only ----------
+            // ---------- global grouping on (size + fingerprint) ----------
             Dictionary<string, List<RRef>> byFp = new Dictionary<string, List<RRef>>(StringComparer.Ordinal);
             foreach (RRef c in colliders)
             {
@@ -445,65 +407,68 @@ namespace DiskIndexer
                 if (!byFp.TryGetValue(key, out g)) { g = new List<RRef>(); byFp[key] = g; }
                 g.Add(c);
             }
-            List<RRef> needFull = new List<RRef>();
+
+            // ---------- tier 2, stage B: tail fingerprints for head-collisions only ----------
+            Dictionary<string, List<RRef>> needTail = new Dictionary<string, List<RRef>>(StringComparer.Ordinal);
             foreach (KeyValuePair<string, List<RRef>> kv in byFp)
                 if (kv.Value.Count >= 2)
                     foreach (RRef c in kv.Value)
-                        if (c.R.Fp.StartsWith("p64:") && c.R.Sha256 == null) needFull.Add(c);
-            needFull.Sort(delegate(RRef a, RRef b)
-            {
-                int c = string.CompareOrdinal(a.M.Label, b.M.Label);
-                if (c != 0) return c;
-                return string.CompareOrdinal(a.R.RelPath, b.R.RelPath);
-            });
-            long fullBytes = 0;
-            foreach (RRef c in needFull) fullBytes += c.R.Size;
-            Console.WriteLine("Tier 3 - probable duplicates to confirm with a full hash: {0} files ({1:0.0} GB).",
-                needFull.Count, fullBytes / 1073741824.0);
-            clock.Restart();
-            long fullDone = 0, fullReused = 0, fullFail = 0;
-            foreach (RRef c in needFull)
+                        if (c.R.Fp.StartsWith("h16:"))
+                        {
+                            List<RRef> g;
+                            if (!needTail.TryGetValue(c.M.Label, out g)) { g = new List<RRef>(); needTail[c.M.Label] = g; }
+                            g.Add(c);
+                        }
+            long tailCount = 0;
+            foreach (KeyValuePair<string, List<RRef>> kv in needTail) tailCount += kv.Value.Count;
+            P(string.Format("Tier 2, stage B - (size + head) collisions needing a tail read: {0} files.", tailCount));
+            foreach (KeyValuePair<string, List<RRef>> kv in needTail)
             {
                 if (_abort) break;
-                Rec r = c.R;
-                string root = c.M.Root;
-                Dictionary<string, string> done;
-                if (resumeDone.TryGetValue(c.M.Label, out done))
-                {
-                    string prev;
-                    if (done.TryGetValue(r.RelPath, out prev) && prev.StartsWith("sha256:"))
-                    {
-                        r.Sha256 = prev.Substring(7);
-                        fullReused++;
-                        continue;
-                    }
-                }
-                string err;
-                string sha = HashFile(root, r.RelPath, out err);
-                if (sha != null)
-                {
-                    r.Sha256 = sha;
-                    fullDone++;
-                    StreamWriter rw;
-                    if (resumeWriters.TryGetValue(c.M.Label, out rw))
-                    {
-                        rw.Write(EscapeTsv(r.RelPath)); rw.Write('\t'); rw.WriteLine("sha256:" + sha);
-                    }
-                }
-                else
-                {
-                    r.Err = err;
-                    fullFail++;
-                    _errors.Add("FULLHASH " + c.M.Label + " " + r.RelPath + " :: " + err);
-                }
-                if (clock.ElapsedMilliseconds >= 15000)
-                {
-                    Console.WriteLine("      confirming: {0}/{1} done ({2:0.0} GB read), {3} failed ...",
-                        fullDone + fullReused, needFull.Count, _bytesHashed / 1073741824.0, fullFail);
-                    clock.Restart();
-                }
+                string label = kv.Key;
+                List<RRef> list = kv.Value;
+                Thread t = new Thread(delegate() { FingerprintStageB(dir, label, list); });
+                t.Start();
+                workers.Add(t);
             }
-            foreach (KeyValuePair<string, StreamWriter> kv in resumeWriters) kv.Value.Close();
+            foreach (Thread t in workers) t.Join();
+            workers.Clear();
+
+            // ---------- tier 3: full hash for probable duplicates, one worker per disk ----------
+            byFp = new Dictionary<string, List<RRef>>(StringComparer.Ordinal);
+            foreach (RRef c in colliders)
+            {
+                if (c.R.Fp == null) continue;
+                string key = c.R.Size + "|" + c.R.Fp;
+                List<RRef> g;
+                if (!byFp.TryGetValue(key, out g)) { g = new List<RRef>(); byFp[key] = g; }
+                g.Add(c);
+            }
+            Dictionary<string, List<RRef>> needFullMap = new Dictionary<string, List<RRef>>(StringComparer.Ordinal);
+            long fullCount = 0, fullBytes = 0;
+            foreach (KeyValuePair<string, List<RRef>> kv in byFp)
+                if (kv.Value.Count >= 2)
+                    foreach (RRef c in kv.Value)
+                        if (c.R.Fp.StartsWith("p64:") && c.R.Sha256 == null)
+                        {
+                            List<RRef> g;
+                            if (!needFullMap.TryGetValue(c.M.Label, out g)) { g = new List<RRef>(); needFullMap[c.M.Label] = g; }
+                            g.Add(c);
+                            fullCount++;
+                            fullBytes += c.R.Size;
+                        }
+            P(string.Format("Tier 3 - probable duplicates to confirm with a full hash: {0} files ({1:0.0} GB).",
+                fullCount, fullBytes / 1073741824.0));
+            foreach (KeyValuePair<string, List<RRef>> kv in needFullMap)
+            {
+                if (_abort) break;
+                string label = kv.Key;
+                List<RRef> list = kv.Value;
+                Thread t = new Thread(delegate() { FullHashStage(dir, label, list); });
+                t.Start();
+                workers.Add(t);
+            }
+            foreach (Thread t in workers) t.Join();
 
             // ---------- duplicate statistics (name is a REPORT signal, never a criterion) ----------
             long dupGroups = 0, dupFiles = 0, sameNameGroups = 0, unconfirmed = 0;
@@ -557,9 +522,228 @@ namespace DiskIndexer
             return (pending > 0 || _errors.Count > 0 || unconfirmed > 0) ? 1 : 0;
         }
 
-        // fingerprint: 128KB head+tail partial; files <= 128KB are fully hashed for free.
-        // head-only would be unsafe: camera JPEGs share near-identical EXIF headers; the
-        // tail (end of compressed data) is what disambiguates. The size is a third witness.
+        // ---------------- resolve workers: one thread per disk ----------------
+        // Each disk is an independent spindle; each worker touches only its own
+        // label's records, its own resume file, and the lock-protected helpers.
+        static long _pending = 0;
+
+        static void FingerprintStageA(string dir, string label, List<RRef> list)
+        {
+            try
+            {
+                string root = list[0].M.Root;
+                if (root == null || !DiskAttached(root, list))
+                {
+                    P(string.Format("Disk {0}: not attached (or sample check failed) - {1} candidates pending. Attach it and re-run --resolve.",
+                        label, list.Count));
+                    Interlocked.Add(ref _pending, list.Count);
+                    return;
+                }
+                Dictionary<string, string> done = LoadResume(Path.Combine(dir, "resume-" + label + ".tsv"));
+                StreamWriter rw = new StreamWriter(Path.Combine(dir, "resume-" + label + ".tsv"), true, new UTF8Encoding(false));
+                rw.AutoFlush = true;   // survive crashes: every result lands on disk immediately
+                int reused = 0, fresh = 0, failed = 0;
+                Stopwatch clock = Stopwatch.StartNew();
+                foreach (RRef c in list)
+                {
+                    if (_abort) break;
+                    Rec r = c.R;
+                    if (r.Size == 0)
+                    {
+                        // all empty files are trivially identical, never read them
+                        r.Sha256 = EmptySha256;
+                        r.Fp = "sha256:" + EmptySha256;
+                        continue;
+                    }
+                    if (r.Fp != null) { reused++; continue; }   // manifest already resolved by an earlier pass
+                    string prev;
+                    if (done.TryGetValue(r.RelPath, out prev) && prev.Length > 0)
+                    {
+                        ApplyResumeValue(r, prev);
+                        reused++;
+                        continue;
+                    }
+                    string err;
+                    string fp = FingerprintHead(root, r.RelPath, r.Size, out err);
+                    if (fp != null)
+                    {
+                        r.Fp = fp;
+                        if (fp.StartsWith("sha256:")) r.Sha256 = fp.Substring(7);
+                        rw.Write(EscapeTsv(r.RelPath)); rw.Write('\t'); rw.WriteLine(fp);
+                        fresh++;
+                    }
+                    else
+                    {
+                        r.Err = err;
+                        failed++;
+                        E("HEADFP " + label + " " + r.RelPath + " :: " + err);
+                    }
+                    if (clock.ElapsedMilliseconds >= 15000)
+                    {
+                        P(string.Format("      {0}: stage A {1}/{2} candidates ({3:0.0} GB read) ...",
+                            label, reused + fresh, list.Count, _bytesHashed / 1073741824.0));
+                        clock.Restart();
+                    }
+                }
+                rw.Close();
+                P(string.Format("Disk {0}: stage A done - {1} head fingerprints (reused {2}), failed {3}.", label, fresh, reused, failed));
+            }
+            catch (Exception ex)
+            {
+                E("THREAD stageA " + label + " :: " + ex.Message.Replace('\r', ' ').Replace('\n', ' '));
+            }
+        }
+
+        static void FingerprintStageB(string dir, string label, List<RRef> list)
+        {
+            try
+            {
+                string root = list[0].M.Root;
+                Dictionary<string, string> done = LoadResume(Path.Combine(dir, "resume-" + label + ".tsv"));
+                StreamWriter rw = new StreamWriter(Path.Combine(dir, "resume-" + label + ".tsv"), true, new UTF8Encoding(false));
+                rw.AutoFlush = true;
+                int fresh = 0, reused = 0, failed = 0;
+                Stopwatch clock = Stopwatch.StartNew();
+                foreach (RRef c in list)
+                {
+                    if (_abort) break;
+                    Rec r = c.R;
+                    string prev;
+                    if (done.TryGetValue(r.RelPath, out prev) && prev.StartsWith("p64:"))
+                    { r.Fp = prev; reused++; continue; }
+                    string err;
+                    string fp = FingerprintFile(root, r.RelPath, r.Size, out err);   // 64KB head + 64KB tail
+                    if (fp != null)
+                    {
+                        r.Fp = fp;
+                        rw.Write(EscapeTsv(r.RelPath)); rw.Write('\t'); rw.WriteLine(fp);
+                        fresh++;
+                    }
+                    else
+                    {
+                        r.Err = err;
+                        failed++;
+                        E("TAILFP " + label + " " + r.RelPath + " :: " + err);
+                    }
+                    if (clock.ElapsedMilliseconds >= 15000)
+                    {
+                        P(string.Format("      {0}: stage B {1}/{2} probable duplicates ({3:0.0} GB read) ...",
+                            label, reused + fresh, list.Count, _bytesHashed / 1073741824.0));
+                        clock.Restart();
+                    }
+                }
+                rw.Close();
+                P(string.Format("Disk {0}: stage B done - {1} tail fingerprints (reused {2}), failed {3}.", label, fresh, reused, failed));
+            }
+            catch (Exception ex)
+            {
+                E("THREAD stageB " + label + " :: " + ex.Message.Replace('\r', ' ').Replace('\n', ' '));
+            }
+        }
+
+        static void FullHashStage(string dir, string label, List<RRef> list)
+        {
+            try
+            {
+                string root = list[0].M.Root;
+                Dictionary<string, string> done = LoadResume(Path.Combine(dir, "resume-" + label + ".tsv"));
+                StreamWriter rw = new StreamWriter(Path.Combine(dir, "resume-" + label + ".tsv"), true, new UTF8Encoding(false));
+                rw.AutoFlush = true;
+                long doneCount = 0, reuseCount = 0, failCount = 0;
+                Stopwatch clock = Stopwatch.StartNew();
+                foreach (RRef c in list)
+                {
+                    if (_abort) break;
+                    Rec r = c.R;
+                    string prev;
+                    if (done.TryGetValue(r.RelPath, out prev) && prev.StartsWith("sha256:"))
+                    { r.Sha256 = prev.Substring(7); reuseCount++; continue; }
+                    string err;
+                    string sha = HashFile(root, r.RelPath, out err);
+                    if (sha != null)
+                    {
+                        r.Sha256 = sha;
+                        doneCount++;
+                        rw.Write(EscapeTsv(r.RelPath)); rw.Write('\t'); rw.WriteLine("sha256:" + sha);
+                    }
+                    else
+                    {
+                        r.Err = err;
+                        failCount++;
+                        E("FULLHASH " + label + " " + r.RelPath + " :: " + err);
+                    }
+                    if (clock.ElapsedMilliseconds >= 15000)
+                    {
+                        P(string.Format("      {0}: tier 3 {1}/{2} confirmed ({3:0.0} GB read) ...",
+                            label, doneCount + reuseCount, list.Count, _bytesHashed / 1073741824.0));
+                        clock.Restart();
+                    }
+                }
+                rw.Close();
+                P(string.Format("Disk {0}: tier 3 done - {1} confirmed (reused {2}), failed {3}.", label, doneCount, reuseCount, failCount));
+            }
+            catch (Exception ex)
+            {
+                E("THREAD tier3 " + label + " :: " + ex.Message.Replace('\r', ' ').Replace('\n', ' '));
+            }
+        }
+
+        // Stage-A fingerprint: ONE seek per file. Files <= 16KB are fully hashed by
+        // the same read; larger files get a 16KB head hash. Only (size + head)
+        // collisions pay for the tail read (stage B) - same-camera JPEGs that
+        // share templated EXIF heads just trigger a tail read that separates them.
+        static string FingerprintHead(string root, string relPath, long size, out string err)
+        {
+            err = null;
+            string plain = root + "\\" + relPath;
+            string firstErr;
+            string fp = TryFingerprintHead(plain, size, out firstErr);
+            if (fp == null) fp = TryFingerprintHead("\\\\?\\" + plain, size, out firstErr);   // long-path fallback
+            if (fp == null) err = firstErr;
+            return fp;
+        }
+
+        static string TryFingerprintHead(string path, long size, out string err)
+        {
+            err = null;
+            const int head = 16 * 1024;
+            try
+            {
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+                    FileShare.Read | FileShare.Write | FileShare.Delete))
+                using (SHA256 sha = SHA256.Create())
+                {
+                    if (fs.Length != size) { err = "size changed since enumeration"; return null; }
+                    byte[] buf = new byte[head];
+                    if (size <= head)
+                    {
+                        long total = 0; int n;
+                        while ((n = fs.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            Interlocked.Add(ref _bytesHashed, n);
+                            sha.TransformBlock(buf, 0, n, null, 0);
+                            total += n;
+                        }
+                        if (total != size) { err = "read incomplete"; return null; }
+                        sha.TransformFinalBlock(buf, 0, 0);
+                        return "sha256:" + Hex(sha.Hash);
+                    }
+                    int got = fs.Read(buf, 0, head);
+                    Interlocked.Add(ref _bytesHashed, got);
+                    sha.TransformBlock(buf, 0, got, null, 0);
+                    sha.TransformFinalBlock(buf, 0, 0);
+                    return "h16:" + Hex(sha.Hash);
+                }
+            }
+            catch (Exception ex)
+            {
+                err = ex.Message.Replace('\r', ' ').Replace('\n', ' ');
+                return null;
+            }
+        }
+
+        // Stage-B fingerprint: 128KB head+tail partial, for (size + head) colliders only.
+        // The tail (end of compressed data) breaks same-camera EXIF template matches.
         static string FingerprintFile(string root, string relPath, long size, out string err)
         {
             err = null;
@@ -588,7 +772,7 @@ namespace DiskIndexer
                         long total = 0; int n;
                         while ((n = fs.Read(buf, 0, buf.Length)) > 0)
                         {
-                            _bytesHashed += n;
+                            Interlocked.Add(ref _bytesHashed, n);
                             sha.TransformBlock(buf, 0, n, null, 0);
                             total += n;
                         }
@@ -597,11 +781,11 @@ namespace DiskIndexer
                         return "sha256:" + Hex(sha.Hash);
                     }
                     int head = fs.Read(buf, 0, part);
-                    _bytesHashed += head;
+                    Interlocked.Add(ref _bytesHashed, head);
                     sha.TransformBlock(buf, 0, head, null, 0);
                     fs.Seek(-part, SeekOrigin.End);
                     int tail = fs.Read(buf, 0, part);
-                    _bytesHashed += tail;
+                    Interlocked.Add(ref _bytesHashed, tail);
                     sha.TransformBlock(buf, 0, tail, null, 0);
                     sha.TransformFinalBlock(buf, 0, 0);
                     return "p64:" + Hex(sha.Hash);
@@ -639,6 +823,7 @@ namespace DiskIndexer
         {
             if (v.StartsWith("sha256:")) { r.Fp = v; r.Sha256 = v.Substring(7); }
             else if (v.StartsWith("p64:")) { r.Fp = v; }
+            else if (v.StartsWith("h16:")) { r.Fp = v; }
             else { r.Sha256 = v; r.Fp = "sha256:" + v; }   // legacy entries from pre-fingerprint runs
         }
 
@@ -915,7 +1100,7 @@ namespace DiskIndexer
                     int n;
                     while ((n = fs.Read(buf, 0, buf.Length)) > 0)
                     {
-                        _bytesHashed += n;
+                        Interlocked.Add(ref _bytesHashed, n);
                         sha.TransformBlock(buf, 0, n, null, 0);
                     }
                     sha.TransformFinalBlock(buf, 0, 0);

@@ -149,12 +149,16 @@ CREATE INDEX idx_files_sha ON files(sha256);
    every manifest at once and applies cheapest evidence first:
    - tier 1: size (free, from enumeration; unique across the whole inventory
      => provably no duplicate, file never opened at all)
-   - tier 2: 128 KB fingerprint (head 64 KB + tail 64 KB), only for global
-     size-colliders. Files <= 128 KB are fully hashed by the same read.
-     Head-only would be unsafe: camera JPEGs share near-identical EXIF
-     headers; the tail (end of compressed data) disambiguates. Per-file cost
-     is dominated by the tail seek (10-15 ms), not bytes, so shrinking the
-     window buys nothing.
+   - tier 2, stage A: 16 KB head fingerprint of every collider, ONE seek per
+     file (files <= 16 KB fully hashed for free). Disks run in PARALLEL, one
+     worker thread per disk: each is an independent spindle, so total time is
+     bounded by the slowest disk, not the sum of all.
+   - tier 2, stage B: 128 KB head+tail fingerprint, only for files whose
+     (size + head) still collides. Same-camera JPEGs with templated EXIF
+     heads just pay one tail read that separates them; nothing is ever
+     falsely collapsed. This two-stage split exists because the real
+     inventory (745k files) turned 93% of files into size-colliders: stage A
+     at ~1 seek per file is the only way to keep the pass affordable.
    - tier 3: full SHA-256, only for files whose (size + fingerprint) still
      collides: probable duplicates, confirmed with certainty.
    Filename is deliberately excluded from matching (renames are the most

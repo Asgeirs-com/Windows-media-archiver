@@ -69,10 +69,12 @@ ripped video).
    diskindexer.exe --resolve C:\Manifests
    ```
 
-   Three tiers, cheapest evidence first (see DESIGN.md):
+   Three tiers, cheapest evidence first (see DESIGN.md), disks worked in
+   PARALLEL (one worker thread per physical disk):
    - files whose size is unique **anywhere in the inventory** are never opened
-   - global size-colliders get a 128 KB fingerprint (head 64 KB + tail 64 KB);
-     files <= 128 KB are fully hashed for free by the same read
+   - global size-colliders get a 16 KB head fingerprint (files <= 16 KB are
+     fully hashed for free by the same read); only (size + head) collisions
+     get a 128 KB head+tail read
    - only files whose (size + fingerprint) still collides get a full SHA-256
 
    It prints per-disk statistics, reuses results from previous runs, and

@@ -9,17 +9,18 @@ three-tier dedup, verified transfers, EXIF-date organization, and a SQLite index
 | [DESIGN.md](DESIGN.md) | Architecture, data contracts, design rationale, test procedures (T1-T7) |
 | [RUNBOOK.md](RUNBOOK.md) | Step-by-step operation, Windows and Linux |
 | [mediatypes.cfg](mediatypes.cfg) | What gets indexed (stages + extensions). Edit here, deploy to both machines |
-| [indexer/diskindexer.cs](indexer/diskindexer.cs) | Windows indexer: enumerate per disk + `--resolve` global dedup pass |
+| [indexer/diskindexer.cs](indexer/diskindexer.cs) | Windows indexer: enumerate per disk + `--resolve` global dedup pass (parallel, two-stage fingerprints) |
 | [puller/diskpuller.py](puller/diskpuller.py) | Linux puller + finalizer (Python 3.8+, standard library only) |
-| [tests/t2-test.ps1](tests/t2-test.ps1) | Automatic T2: enumerate-mode contract |
-| [tests/t3-test.ps1](tests/t3-test.ps1) | Automatic T3: resolve-mode contract (two disks + pending case) |
+| [tests/t2-test.ps1](tests/t2-test.ps1) | Automatic T2: enumerate-mode contract (asserts build version) |
+| [tests/t3-test.ps1](tests/t3-test.ps1) | Automatic T3: resolve-mode contract, two disks + pending case |
 
 **Pipeline:** enumerate each disk on Windows (metadata only, no file reads)
--> `--resolve` once with all disks attached (tier 1 size, tier 2 128 KB
-fingerprint, tier 3 full SHA-256 only for probable duplicates) -> pull unique
-files over read-only SMB with inline verification -> extract metadata on Linux
--> EXIF-date folders + `index.db` + `duplicates.csv`.
+-> `--resolve` once with all disks attached (tier 1 size, tier 2 16 KB head then
+128 KB head+tail fingerprints, tier 3 full SHA-256 only for probable duplicates;
+disks worked in parallel) -> pull unique files over read-only SMB with inline
+verification -> extract metadata on Linux -> EXIF-date folders + `index.db` +
+`duplicates.csv`.
 
-**Status:** Python side tested end-to-end on synthetic data. C# side
-compile-tested on the target machine (C# 5 / in-box csc.exe); after any change,
-re-run tests T2 and T3 in `tests/` before first real use.
+**Current build: diskindexer 1.4 (2026-12-17).** Tests T2/T3 assert the exe
+version, so a stale compile is caught immediately. When the fingerprint scheme
+changes between versions, delete the resume-*.tsv files before resolving.
