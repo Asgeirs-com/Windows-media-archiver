@@ -177,6 +177,16 @@ def choose_winners(manifest_items):
     the common duplicate pattern); it is reported in duplicates.csv as a
     human-review signal instead.
     Returns (to_pull, dup_pairs); each dup pair is ((wlabel,wr),(dlabel,dr),confirmed)."""
+    def sha_of(r):
+        """Content hash when one is known: the sha256 field, or a legacy
+        record's full hash carried in fp ("sha256:<hex>", sha256 field null).
+        Returns None for p64/h16 fingerprints (partial evidence only)."""
+        s = r.get("sha256")
+        if s:
+            return s
+        fp0 = r.get("fp") or ""
+        return fp0[7:] if fp0.startswith("sha256:") else None
+
     by_key = {}
     orphans = []
     for label, r in manifest_items:
@@ -200,7 +210,7 @@ def choose_winners(manifest_items):
             to_pull.append(group[0])
             continue
         group.sort(key=lambda t: (len(t[1]["path"]), t[1]["path"]))
-        confirmed = all(t[1].get("sha256") for t in group)
+        confirmed = all(sha_of(t[1]) for t in group)
         to_pull.append(group[0])
         for loser in group[1:]:
             dup_pairs.append((group[0], loser, confirmed))
@@ -357,8 +367,12 @@ def cmd_pull(args):
             if item is STOP:
                 return
             label, r, read_label, read_path = item
-            sha = r.get("sha256")
             fp = r.get("fp")
+            sha = r.get("sha256")
+            if sha is None:
+                # legacy record: full hash travels in fp ("sha256:<hex>")
+                if fp and fp.startswith("sha256:"):
+                    sha = fp[7:]
             src = src_file(label_dirs[read_label], read_path)
             name = r["path"].split("\\")[-1]
             with alloc_lock:

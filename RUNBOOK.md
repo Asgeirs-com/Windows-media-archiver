@@ -171,6 +171,11 @@ python3 puller/bench-pull.py --src-root /mnt/shares --dest /mnt/archive \
 source is read-only. Note: resolve's stage-A rate is seek-bound and NOT a
 copy estimate - only this measurement is.)
 
+Note on legacy records: the 1.x-era resolve stored some full hashes as
+`fp:"sha256:<hex>"` with an empty sha256 field. The puller recognizes this,
+counts such groups content-confirmed, and verifies bytes against that hash at
+copy time. Nothing to do, just don't be surprised by the format.
+
 Two optional resolve modes worth knowing:
 
 - Fingerprint-only (skip stage 3 entirely, no full-hash confirmation):

@@ -227,6 +227,45 @@ def main():
     bad4 = [q for q in st4 if sha(open(q["dst"], "rb").read()) != q["sha256"]]
     check(not bad4, "prefer-disk: every copied file still hash-verified against the manifest")
 
+    print("3d. Legacy records (full hash in fp, sha256 field null)")
+    # the 1.x-era resolve wrote some records as fp="sha256:<hex>" with
+    # sha256=null: dedup must group them, the strict gate must count them
+    # confirmed, and the pull must verify content against the derived hash.
+    lmans = os.path.join(root, "mans-legacy")
+    os.makedirs(lmans, exist_ok=True)
+    lshares = os.path.join(root, "shares-legacy")
+    legc = b"LEGACY-CONTENT-42" * 3
+    hleg = sha(legc)
+    def lrec(path):
+        return {"stage": "photos", "path": path, "ext": "jpg", "size": len(legc),
+                "mtime": "2011-07-15T10:00:00Z", "fp": "sha256:" + hleg,
+                "sha256": None, "err": None}
+    for sub, rel in (("a/pics", "pics" + os.sep + "legA.jpg"),
+                     ("b/backup", "backup" + os.sep + "legB.jpg")):
+        d = os.path.join(lshares, sub)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, os.path.basename(rel)), "wb") as f:
+            f.write(legc)
+    for lbl, drive, rel in ((A, "X:", "pics\\legA.jpg"),
+                            (B, "Y:", "backup\\legB.jpg")):
+        with open(os.path.join(lmans, "manifest-%s-photos.jsonl" % lbl), "w", encoding="utf-8") as f:
+            meta = {"_meta": 1, "disk": lbl, "drive": drive, "root": drive + "\\",
+                    "stage": "photos", "scanned": "t", "resolved": "t"}
+            f.write(json.dumps(meta) + "\n")
+            f.write(json.dumps(lrec(rel)) + "\n")
+    archive5 = os.path.join(root, "archive5")
+    state5 = os.path.join(root, "state5", "copied.jsonl")
+    rL = run_pull(puller, os.path.join(lmans, "manifest-*.jsonl"),
+                  lshares, archive5, state5)   # NOTE: no --allow-unconfirmed
+    check(rL.returncode == 0, "legacy pair pulls WITHOUT --allow-unconfirmed (counted confirmed)")
+    check("copied 1" in rL.stderr and "(0 unconfirmed)" in rL.stderr,
+          "legacy pair deduped, group counted confirmed")
+    st5 = [json.loads(l) for l in open(state5, encoding="utf-8") if l.strip()]
+    check(len(st5) == 1 and st5[0]["sha256"] == hleg,
+          "legacy record content-verified against the fp-carried full hash")
+    dup5 = list(csv.reader(open(os.path.join(archive5, "duplicates.csv"), encoding="utf-8")))
+    check(len(dup5) == 2, "legacy duplicates.csv: header + one loser")
+
     print("4. Strict gate (unconfirmed probable duplicate)")
     mans2 = os.path.join(root, "manifests-unconfirmed")
     os.makedirs(mans2)

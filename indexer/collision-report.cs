@@ -11,7 +11,8 @@
 // the report is always a valid snapshot of a moment in time.
 //
 // Fingerprint prefixes in the manifests (as written by diskindexer):
-//   sha256:<hex>  fully hashed (stage C, or a <=16KB file hashed whole by A)
+//   sha256:<hex>  fully hashed (stage C, a <=16KB file hashed whole by A, or a
+//                 legacy 1.x record: full hash in fp, sha256 field null)
 //   p64:<hex>     64KB head + 64KB tail (stage B) - probable duplicate
 //   h16:<hex>     16KB head only (stage A) - candidate, stage B will split
 //
@@ -56,7 +57,7 @@ class CollisionReport
 
         Regex rxSize = new Regex(@"""size"":\s*(\d+)");
         Regex rxPath = new Regex(@"""path"":\s*""((?:[^""\\]|\\.)*)""");
-        Regex rxFp = new Regex(@"""fp"":\s*""((?:p64|h16):[0-9a-f]{16,})""");
+        Regex rxFp = new Regex(@"""fp"":\s*""((?:p64|h16|sha256):[0-9a-f]{16,})""");
         Regex rxSha = new Regex(@"""sha256"":\s*""([0-9a-f]{64})""");
 
         Dictionary<long, List<Rec>> sizeGroups = new Dictionary<long, List<Rec>>();
@@ -92,7 +93,7 @@ class CollisionReport
                     else if (mF.Success)
                     {
                         key = mF.Groups[1].Value;
-                        kind = key.StartsWith("p64:") ? 2 : 1;
+                        kind = key.StartsWith("p64:") ? 2 : (key.StartsWith("h16:") ? 1 : 3);
                     }
 
                     Rec r = new Rec();
