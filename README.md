@@ -7,7 +7,7 @@ three-tier dedup, verified transfers, EXIF-date organization, and a SQLite index
 | File | What it is |
 | --- | --- |
 | [DESIGN.md](DESIGN.md) | Architecture, data contracts, design rationale, test procedures (T1-T7) |
-| [RUNBOOK.md](RUNBOOK.md) | Step-by-step operation, Windows and Linux |
+| [RUNBOOK.md](RUNBOOK.md) | Step-by-step operation, Windows and Linux, incl. troubleshooting |
 | [mediatypes.cfg](mediatypes.cfg) | What gets indexed (stages + extensions). Edit here, deploy to both machines |
 | [indexer/diskindexer.cs](indexer/diskindexer.cs) | Windows indexer: enumerate + `--resolve [--no-confirm]` global dedup (build 1.6) |
 | [indexer/collision-report.cs](indexer/collision-report.cs) | Live dedup assessment from manifests; safe while resolve runs (Windows, csc.exe) |

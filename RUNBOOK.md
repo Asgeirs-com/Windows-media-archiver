@@ -128,11 +128,28 @@ username=yourwindowsuser
 password=yourwindowspassword
 ```
 
-Copy the manifest files **and the same mediatypes.cfg** from the Windows PC:
+Create the working directories once and make them user-owned, so the pull
+does not need sudo (pick one lane: either chown and run as user, or run every
+tool with sudo - do not mix):
+
+```bash
+sudo mkdir -p /srv/manifests /srv/state
+sudo chown -R $USER: /srv/manifests /srv/state
+```
+
+Copy the manifest files **and the same mediatypes.cfg** from the Windows PC
+(scp as below, or a USB stick, or a temporarily shared folder - ~190 MB):
 
 ```bash
 scp user@windows-pc:'C:/Manifests/manifest-*.jsonl' /srv/manifests/
 scp user@windows-pc:'C:/Manifests/mediatypes.cfg' /srv/manifests/
+```
+
+Verify the copy before pulling - the line count must match the Windows side
+exactly (records + one `_meta` header per manifest):
+
+```bash
+wc -l /srv/manifests/manifest-*.jsonl
 ```
 
 ## 5. Per disk: mount and pull
@@ -170,11 +187,6 @@ python3 puller/bench-pull.py --src-root /mnt/shares --dest /mnt/archive \
 (Writes a `bench-tmp/` folder on the archive, deletes it afterwards; the
 source is read-only. Note: resolve's stage-A rate is seek-bound and NOT a
 copy estimate - only this measurement is.)
-
-Note on legacy records: the 1.x-era resolve stored some full hashes as
-`fp:"sha256:<hex>"` with an empty sha256 field. The puller recognizes this,
-counts such groups content-confirmed, and verifies bytes against that hash at
-copy time. Nothing to do, just don't be surprised by the format.
 
 Two optional resolve modes worth knowing:
 
@@ -281,3 +293,20 @@ SELECT dup_src FROM duplicates WHERE sha256 = (SELECT sha256 FROM files WHERE ds
 - **A stage is missing on the Linux side** (`WARN: stage '...' not in config`):
   the Linux `mediatypes.cfg` differs from the Windows one; copy it over.
 - **exFAT**: no journal, always eject/unmount cleanly before unplugging.
+- **Resolve was closed mid-rewrite** (collision-report shows a large
+  "no fingerprint yet" although stages A/B completed): the manifests are
+  half-updated. Re-run `--resolve [--no-confirm]`: every fingerprint is
+  reused from the resume files, stage A finishes in minutes, and all
+  manifests get a clean full rewrite.
+- **collision-report's "archive now" is a floor**, not the total: it counts
+  unique-size files plus duplicate-group winners, but not colliders that
+  proved unique (singleton fingerprints). Budget the archive disk with
+  headroom above the projection.
+- **Ctrl+C on the Linux pull** kills the process outright (no handler), but
+  it is crash-safe: state is appended per completed file and copies are
+  renamed atomically. Re-run the same command - completed files are skipped
+  ("skipped (already present)" in the final summary; the "copied N" progress
+  counter only counts new copies this run). `wc -l <state>` shows true
+  cumulative progress. For long pulls, run detached (`tmux` or `nohup`).
+- **"Permission denied" writing to /srv/**: see the ownership note in
+  section 4 - chown once and run as user, or run everything with sudo.
