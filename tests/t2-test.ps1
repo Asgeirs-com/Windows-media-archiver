@@ -1,7 +1,11 @@
-# t2-test.ps1 — fully automatic T2 test for diskindexer.exe
+
+# t2-test.ps1 — automatic T2 test for diskindexer.exe (ENUMERATE mode)
 #
-# Creates a synthetic fixture folder, runs the indexer twice (second run proves
-# the crash-resume mechanism), then verifies every pass criterion from DESIGN.md.
+# Verifies that enumeration is metadata-only: builds a synthetic fixture, runs
+# the indexer once, and checks every record has fp=null and sha256=null (no
+# file was ever opened), plus structure: stage filtering, Norwegian filenames,
+# ignored extensions, manifest _meta header, BOM-free empty error file.
+# Dedup/fingerprinting behavior is covered by t3-test.ps1 (RESOLVE mode).
 #
 # How to run (repo layout: this script in tests\, indexer in indexer\):
 #
@@ -46,81 +50,73 @@ foreach ($p in @($Root, $Out)) {
 }
 New-Item -ItemType Directory -Force -Path "$Root\pics", "$Root\backup", "$Root\stuff" | Out-Null
 
-# Norwegian filename built from code points: ae oe aa (mojibake-proof)
 $ae = [char]0x00E6; $oe = [char]0x00F8; $aa = [char]0x00E5
 $norskNavn = "bild $ae$oe$aa.jpg"
 
-$photo = "FAKE-JPG-BYTES 0123456789 ABCDEFGHIJ"     # identical bytes in three files
+$photo = "FAKE-JPG-BYTES 0123456789 ABCDEFGHIJ"
 [IO.File]::WriteAllText("$Root\pics\IMG_001.jpg",        $photo)
 [IO.File]::WriteAllText("$Root\backup\IMG_001_copy.jpg",  $photo)
 [IO.File]::WriteAllText("$Root\pics\$norskNavn",          $photo)
-[IO.File]::WriteAllText("$Root\pics\unique.jpg", "UNIQUE-PHOTO-DIFFERENT-LENGTH")   # unique size
-[IO.File]::WriteAllText("$Root\pics\empty.jpg", "")        # zero-byte pair
+[IO.File]::WriteAllText("$Root\pics\unique.jpg", "UNIQUE-PHOTO-DIFFERENT-LENGTH")
+[IO.File]::WriteAllText("$Root\pics\empty.jpg", "")
 [IO.File]::WriteAllText("$Root\backup\empty2.jpg", "")
-[IO.File]::WriteAllText("$Root\stuff\clip.mov", "FAKE-MOV")                        # stage: clips
-[IO.File]::WriteAllText("$Root\stuff\screenshot.png", "NOT A CAMERA")              # must be ignored
+[IO.File]::WriteAllText("$Root\stuff\clip.mov", "FAKE-MOV")
+[IO.File]::WriteAllText("$Root\stuff\screenshot.png", "NOT A CAMERA")
 [IO.File]::WriteAllText("$Root\stuff\meme.webp", "IGNORED")
 [IO.File]::WriteAllText("$Root\stuff\holiday.mkv", "IGNORED")
 [IO.File]::WriteAllText("$Root\stuff\notes.txt", "IGNORED")
 
-# ---------------------------------------------------------------- run 1
-Write-Host "2. Running indexer (fresh) ..."
+# ---------------------------------------------------------------- run
+Write-Host "2. Running indexer (enumerate only) ..."
 $run1 = (& $exe $Root $Out $Label 2>&1 | Out-String)
 Write-Host $run1
 Check ($LASTEXITCODE -eq 0) "indexer exit code 0"
-
-# ---------------------------------------------------------------- run 2 (resume)
-Write-Host "3. Running indexer again (resume check) ..."
-$run2 = (& $exe $Root $Out $Label 2>&1 | Out-String)
-Check ($run2 -match "Resuming: \d+ previously hashed files") "resume: second run skips already-hashed files"
+Check ($run1 -match "Metadata only") "console says no files were read"
 
 # ---------------------------------------------------------------- verify
-Write-Host "4. Verifying manifests ..."
+Write-Host "3. Verifying manifests ..."
 
 $photosPath = Join-Path $Out "manifest-$Label-photos.jsonl"
 $clipsPath  = Join-Path $Out "manifest-$Label-clips.jsonl"
 $errPath    = Join-Path $Out "errors-$Label.txt"
 
-$photos = @(Get-Content -Encoding UTF8 $photosPath | ForEach-Object { $_ | ConvertFrom-Json })
-$clips  = @(Get-Content -Encoding UTF8 $clipsPath  | ForEach-Object { $_ | ConvertFrom-Json })
+$photosLines = @(Get-Content -Encoding UTF8 $photosPath)
+$clipsLines  = @(Get-Content -Encoding UTF8 $clipsPath)
+
+# first line is the _meta header
+$metaP = $photosLines[0] | ConvertFrom-Json
+$metaC = $clipsLines[0]  | ConvertFrom-Json
+Check ($metaP._meta -eq 1 -and $metaP.disk -eq $Label -and $metaP.stage -eq "photos" -and $metaP.root -eq $Root) "photos manifest _meta header (disk/drive/root/stage)"
+Check ($metaC.stage -eq "clips") "clips manifest _meta header (stage)"
+
+$photos = @($photosLines | Select-Object -Skip 1 | ForEach-Object { $_ | ConvertFrom-Json })
+$clips  = @($clipsLines  | Select-Object -Skip 1 | ForEach-Object { $_ | ConvertFrom-Json })
 
 Check ($photos.Count -eq 6) "photos manifest has 6 records (got $($photos.Count))"
-Check ($clips.Count -eq 1 -and $clips[0].ext -eq "mov" -and $clips[0].sha256 -eq $null) "clips manifest has only clip.mov, unhashed"
+Check ($clips.Count -eq 1 -and $clips[0].ext -eq "mov") "clips manifest has only clip.mov"
+
+# THE core contract of enumerate mode: zero file reads, all fp/sha null
+$readFiles = @($photos + $clips) | Where-Object { $_.fp -ne $null -or $_.sha256 -ne $null }
+Check ($readFiles.Count -eq 0) "no record has fp or sha256 (no file was opened)"
 
 Check (-not (Test-Path (Join-Path $Out "manifest-$Label-archives.jsonl"))) "no archives manifest (stage disabled)"
+Check (-not (Test-Path (Join-Path $Out "resume-$Label.tsv"))) "no resume file (enumerate mode never hashes)"
 
 $ignored = @($photos + $clips) | Where-Object { $_.path -match "screenshot|meme|notes|holiday" }
 Check ($ignored.Count -eq 0) "ignored files absent (png/webp/mkv/txt)"
 
-# duplicate trio: identical sha256, matching an independent hash of the file
-$dupes = @($photos | Where-Object { $_.size -eq $photo.Length })
-$expectedSha = (Get-FileHash -Algorithm SHA256 "$Root\pics\IMG_001.jpg").Hash.ToLower()
-Check ($dupes.Count -eq 3) "size-collision group has 3 records (got $($dupes.Count))"
-Check (($dupes | Select-Object -ExpandProperty sha256 -Unique).Count -eq 1 -and
-       $dupes[0].sha256 -eq $expectedSha) "all 3 duplicates share the correct sha256 (independently computed)"
-
-# zero-byte files: constant empty-hash, never read
-$empties = @($photos | Where-Object { $_.size -eq 0 })
-Check ($empties.Count -eq 2 -and
-       (@($empties | ForEach-Object { $_.sha256 } | Select-Object -Unique).Count -eq 1) -and
-       $empties[0].sha256 -eq "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") `
-       "empty files share the empty-input sha256 without being read"
-
-# unique size => no hash needed
 $uniq = $photos | Where-Object { $_.path -eq "pics\unique.jpg" }
-Check ($uniq -and $uniq.sha256 -eq $null) "unique-size file has sha256 null"
+Check ($uniq -ne $null -and $uniq.size -eq 30) "unique-size file recorded with correct size"
 
-# Norwegian filename survives intact
 $norsk = $photos | Where-Object { $_.path -eq "pics\$norskNavn" }
 Check ($norsk -ne $null) "Norwegian filename intact in manifest ($norskNavn)"
 
-# error log empty
 Check ((Test-Path $errPath) -and ((Get-Item $errPath).Length -eq 0)) "errors file exists and is empty"
 
 # ---------------------------------------------------------------- summary
 Write-Host ""
 if ($fail -eq 0) {
-    Write-Host "T2 PASSED: $pass checks passed. diskindexer.exe is ready for real disks." -ForegroundColor Green
+    Write-Host "T2 PASSED: $pass checks passed. Enumerate mode verified; run t3-test.ps1 for resolve mode." -ForegroundColor Green
     if ($Keep) {
         Write-Host "Fixture and output kept for inspection: $Root, $Out"
     } else {

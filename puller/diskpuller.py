@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """diskpuller.py — Linux-side puller for the Windows media disk migration.
 
@@ -141,6 +142,10 @@ def state_shas(records):
     return set(r["sha256"] for r in records if r.get("sha256"))
 
 
+def state_fps(records):
+    return set((r.get("size"), r.get("fp")) for r in records if r.get("fp"))
+
+
 # ---------------------------------------------------------------- stage config
 DEFAULT_STAGE_TOOLS = {"photos": "exif", "clips": "video"}
 
@@ -162,25 +167,41 @@ def load_stage_tools(cfg_path):
 
 # ---------------------------------------------------------------- dedup logic
 def choose_winners(manifest_items):
-    """Pick one winner per SHA-256 group (shortest original path wins, then
-    lexicographic). Records with a null sha256 had a unique file size, so they
-    cannot have duplicates. Returns (to_pull, duplicate_pairs)."""
-    by_sha = {}
-    singles = []
-    for label, r in manifest_items:
-        sha = r.get("sha256")
-        if sha:
-            by_sha.setdefault(sha, []).append((label, r))
-        else:
-            singles.append((label, r))
+    """Pick one winner per duplicate group, ACROSS ALL DISKS.
 
-    to_pull = list(singles)
+    Groups are formed by identical (size + fingerprint) - the same evidence
+    Windows' --resolve used. A group is 'confirmed' when every member carries
+    a full sha256. Filename is deliberately NOT part of matching (renames are
+    the common duplicate pattern); it is reported in duplicates.csv as a
+    human-review signal instead.
+    Returns (to_pull, dup_pairs); each dup pair is ((wlabel,wr),(dlabel,dr),confirmed)."""
+    by_key = {}
+    orphans = []
+    for label, r in manifest_items:
+        fp = r.get("fp")
+        sha = r.get("sha256")
+        if fp:
+            key = (r.get("size"), fp)
+        elif sha:
+            key = (r.get("size"), "sha256:" + sha)   # legacy manifests without fp
+        else:
+            key = None
+        if key is None:
+            orphans.append((label, r))
+        else:
+            by_key.setdefault(key, []).append((label, r))
+
+    to_pull = list(orphans)
     dup_pairs = []
-    for sha, group in by_sha.items():
+    for key, group in by_key.items():
+        if len(group) < 2:
+            to_pull.append(group[0])
+            continue
         group.sort(key=lambda t: (len(t[1]["path"]), t[1]["path"]))
+        confirmed = all(t[1].get("sha256") for t in group)
         to_pull.append(group[0])
         for loser in group[1:]:
-            dup_pairs.append((group[0], loser))
+            dup_pairs.append((group[0], loser, confirmed))
     return to_pull, dup_pairs
 
 
@@ -201,7 +222,10 @@ def dest_slot(dest, stage, mtime_iso, name):
 
 
 def copy_verified(src, dst, expect_size, expect_sha, mtime_iso):
-    """Stream src -> dst while hashing. Verify size always, sha256 when known.
+    """Stream src -> dst while hashing. Verify size always, sha256 when the
+    manifest has one. The full sha256 of the copied bytes is ALWAYS computed
+    (the bytes are in RAM anyway) and returned, so the archive ends with a
+    complete verified hash registry even for files Windows never fully hashed.
     Writes to <dst>.part and atomically renames, so crashes never leave a
     half-written file posing as a copy."""
     h = hashlib.sha256()
@@ -228,6 +252,7 @@ def copy_verified(src, dst, expect_size, expect_sha, mtime_iso):
             os.utime(dst, (t, t))
         except ValueError:
             pass
+    return h.hexdigest()
 
 
 def cmd_pull(args):
@@ -239,10 +264,20 @@ def cmd_pull(args):
     state = load_state(args.state)
     already = state_keys(state)
     have_shas = state_shas(state)
+    have_fps = state_fps(state)
 
     to_pull, dup_pairs = choose_winners(manifest_items)
-    err("Files to consider: %d. Winners: %d. Duplicate records: %d."
-        % (len(manifest_items), len(to_pull), len(dup_pairs)))
+    unconfirmed = [p for p in dup_pairs if not p[2]]
+    err("Files to consider: %d. Winners: %d. Duplicate records: %d (%d unconfirmed)."
+        % (len(manifest_items), len(to_pull), len(dup_pairs), len(unconfirmed)))
+
+    # Strict gate: probable duplicates must be content-confirmed by --resolve
+    # on Windows before we refuse to copy the extra bytes.
+    if unconfirmed and not args.allow_unconfirmed:
+        err("ERROR: %d duplicate pair(s) are probable (size + partial fingerprint) but not content-confirmed." % len(unconfirmed))
+        err("       Run:  diskindexer.exe --resolve <manifestsDir>   on Windows, all disks attached, then pull again.")
+        err("       To proceed on fingerprint evidence anyway: --allow-unconfirmed (such groups are marked 'fp-only').")
+        return 1
 
     # Match every manifest's disk to its mounted share under --src-root.
     groups = {}
@@ -271,7 +306,8 @@ def cmd_pull(args):
     state_f = open(args.state, "a", encoding="utf-8")
     errors_f = open(os.path.join(args.dest, "pull-errors.jsonl"), "a", encoding="utf-8")
 
-    # Duplicates report: which paths lost, and to which winner.
+    # Duplicates report: which paths lost, and to which winner. same_name and
+    # confirmed are REVIEW SIGNALS for the human; neither is a matching criterion.
     dup_csv = os.path.join(args.dest, "duplicates.csv")
     reported = set()
     if os.path.exists(dup_csv):
@@ -284,11 +320,15 @@ def cmd_pull(args):
     with open(dup_csv, "a", newline="", encoding="utf-8") as cf:
         w = csv.writer(cf)
         if write_header:
-            w.writerow(["winner_disk", "winner_src", "dup_disk", "dup_src", "size", "sha256"])
-        for (wlabel, wr), (dlabel, dr) in dup_pairs:
+            w.writerow(["winner_disk", "winner_src", "dup_disk", "dup_src",
+                        "size", "sha256", "confirmed", "same_name"])
+        for (wlabel, wr), (dlabel, dr), confirmed in dup_pairs:
             if (dlabel, dr["path"]) in reported:
                 continue  # already reported on a previous resume
-            w.writerow([wlabel, wr["path"], dlabel, dr["path"], dr["size"], dr.get("sha256") or ""])
+            same_name = str(wr["path"].split("\\")[-1]).lower() == str(dr["path"].split("\\")[-1]).lower()
+            w.writerow([wlabel, wr["path"], dlabel, dr["path"], dr["size"],
+                        wr.get("sha256") or "", "yes" if confirmed else "fp-only",
+                        "yes" if same_name else ""])
             reported.add((dlabel, dr["path"]))
             new_dups += 1
 
@@ -298,19 +338,22 @@ def cmd_pull(args):
             skipped += 1
             continue
         sha = r.get("sha256")
-        if sha and sha in have_shas:
+        fp = r.get("fp")
+        if (fp and (r["size"], fp) in have_fps) or (sha and sha in have_shas):
             # Same content already pulled in an earlier run/disk: record as duplicate.
             skipped += 1
             with open(dup_csv, "a", newline="", encoding="utf-8") as cf:
-                csv.writer(cf).writerow(["(pulled-earlier)", "", label, r["path"], r["size"], sha or ""])
+                csv.writer(cf).writerow(["(pulled-earlier)", "", label, r["path"], r["size"],
+                                         sha or "", "", ""])
             continue
         src = src_file(label_dirs[label], r["path"])
         name = r["path"].split("\\")[-1]
         dst = dest_slot(args.dest, r["stage"], r.get("mtime"), name)
         try:
-            copy_verified(src, dst, r["size"], sha, r.get("mtime"))
-            rec = {"disk": label, "src": r["path"], "dst": dst, "sha256": sha,
-                   "size": r["size"], "mtime": r.get("mtime"), "stage": r["stage"], "ext": r["ext"]}
+            got_sha = copy_verified(src, dst, r["size"], sha, r.get("mtime"))
+            rec = {"disk": label, "src": r["path"], "dst": dst, "sha256": got_sha,
+                   "fp": fp, "size": r["size"], "mtime": r.get("mtime"),
+                   "stage": r["stage"], "ext": r["ext"]}
             state_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
             state_f.flush()
             copied += 1
@@ -455,7 +498,8 @@ def cmd_finalize(args):
         else:
             kept += 1   # tool 'none' (or unknown): stays in its mtime folder
 
-        rows.append((dst, stage, r["ext"], r["size"], r.get("sha256"), r["src"], r["disk"],
+        rows.append((dst, stage, r["ext"], r["size"], r.get("sha256"), r.get("fp"),
+                     r["src"], r["disk"],
                      r.get("mtime"), meta.get("DateTimeOriginal") or meta.get("exif_datetime"),
                      meta.get("Make"), meta.get("Model"), meta.get("ImageWidth") or meta.get("width"),
                      meta.get("ImageHeight") or meta.get("height"),
@@ -464,24 +508,24 @@ def cmd_finalize(args):
     db = sqlite3.connect(args.db)
     db.executescript("""
     CREATE TABLE IF NOT EXISTS files(
-      dst TEXT PRIMARY KEY, stage TEXT, ext TEXT, size INTEGER, sha256 TEXT,
+      dst TEXT PRIMARY KEY, stage TEXT, ext TEXT, size INTEGER, sha256 TEXT, fp TEXT,
       src TEXT, disk TEXT, mtime TEXT, taken TEXT,
       make TEXT, model TEXT, width INTEGER, height INTEGER,
       duration_s REAL, codec TEXT);
     CREATE TABLE IF NOT EXISTS duplicates(
       winner_disk TEXT, winner_src TEXT, dup_disk TEXT, dup_src TEXT,
-      size INTEGER, sha256 TEXT);
+      size INTEGER, sha256 TEXT, confirmed TEXT, same_name TEXT);
     CREATE INDEX IF NOT EXISTS idx_files_sha ON files(sha256);
     """)
     db.execute("DELETE FROM files")
-    db.executemany("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    db.executemany("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
 
     dup_csv = os.path.join(args.dest, "duplicates.csv")
     if os.path.exists(dup_csv):
         with open(dup_csv, newline="", encoding="utf-8") as f:
-            dup_rows = [row for row in csv.reader(f)][1:]
+            dup_rows = [row + [""] * (8 - len(row)) for row in csv.reader(f)][1:]
         db.execute("DELETE FROM duplicates")
-        db.executemany("INSERT INTO duplicates VALUES (?,?,?,?,?,?)", dup_rows)
+        db.executemany("INSERT INTO duplicates VALUES (?,?,?,?,?,?,?,?)", dup_rows)
     db.commit()
 
     n_files = len(rows)
@@ -509,6 +553,8 @@ def main():
                    help="directory containing the mounted Windows share(s); each disk is matched to its share by fingerprint")
     p.add_argument("--dest", required=True, help="destination root on the external disk")
     p.add_argument("--state", default="copied.jsonl", help="append-only state file (resume log)")
+    p.add_argument("--allow-unconfirmed", action="store_true",
+                   help="proceed even if some duplicate groups lack full-hash confirmation (marked fp-only)")
 
     p = sub.add_parser("finalize", help="EXIF reorganize + metadata + SQLite index")
     p.add_argument("--dest", required=True, help="destination root on the external disk")

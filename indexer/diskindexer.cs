@@ -1,9 +1,27 @@
+
 // diskindexer.cs — Windows-side media disk indexer (config-driven stages).
 //
-// Phase 1: enumerate files on a disk that match any stage in mediatypes.cfg
-//          (metadata only, fast).
-// Phase 2: hash ONLY files whose size is shared with another file (dedup candidates).
-// Output: one JSONL manifest per stage + resume file, written to an output dir.
+// Two modes:
+//
+//   1. Enumerate:  diskindexer.exe D:\ C:\Manifests [label] [cfgPath]
+//      Walks the disk, records metadata ONLY (paths, sizes, mtimes). Zero file
+//      reads. Fast: about a minute for ~85k files. Produces manifest-<label>-<stage>.jsonl.
+//
+//   2. Resolve:    diskindexer.exe --resolve C:\Manifests
+//      Global dedup resolution across ALL enumerated disks (attach them first):
+//        tier 1: finds global size collisions across every manifest
+//        tier 2: fingerprints ONLY those colliders: 128KB (head 64KB + tail 64KB).
+//                Files <= 128KB get their full SHA-256 for free (reading them
+//                whole IS the full hash).
+//        tier 3: full SHA-256, but only for files whose (size + fingerprint)
+//                still collides with another file => probable duplicates only.
+//      Rewrites manifests with fp/sha256 filled in and prints per-disk dup stats.
+//      Interrupt-safe: progress appended to resume-<label>.tsv; re-run to continue.
+//
+// Rationale: duplicates live ACROSS disks, so dedup decisions must use the global
+// inventory; and full hashing is the expensive last resort, gated behind cheap
+// evidence. Filename is a REPORT signal only (renames are common), never a
+// matching criterion. See DESIGN.md (three-tier dedup).
 //
 // Stage definitions come from mediatypes.cfg — the same file the Linux puller
 // uses. Without it, built-in defaults apply: [photos] (jpg/heic/raw/tiff, exif)
@@ -12,14 +30,11 @@
 //
 // Design rules:
 //  - Never crashes on a single bad file; errors are recorded per file and the scan continues.
-//  - Crash-resumable: hashing progress is appended to a resume file; re-running skips done work.
+//  - Crash-resumable: resolve progress is appended to a resume file; re-running skips done work.
 //  - Paths stored relative to the disk root (backslash-separated), UTF-8, long-path safe.
 //  - Zero install: compiles with the C# compiler that ships with Windows (.NET Framework).
 //
 // Build:  C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /out:diskindexer.exe diskindexer.cs
-// Run:    diskindexer.exe D:\ C:\Manifests
-//         (config: mediatypes.cfg in the current directory or beside the exe;
-//          optional args: [label] [cfgPath], e.g. diskindexer.exe D:\ C:\M mydisk D:\mediatypes.cfg)
 
 using System;
 using System.Collections.Generic;
@@ -38,7 +53,8 @@ namespace DiskIndexer
         public string StageName;
         public long Size;
         public string Mtime;   // ISO-8601 UTC
-        public string Sha256;  // null if not a dedup candidate
+        public string Fp;      // fingerprint: "sha256:<hex>" (fully hashed) | "p64:<hex>" (head+tail 64KB) | null (untouched)
+        public string Sha256;  // full content hash, null until confirmed
         public string Err;     // null if ok
     }
 
@@ -112,9 +128,21 @@ namespace DiskIndexer
 
         static int Main(string[] args)
         {
+            // ---- resolve mode: global dedup resolution across all manifests ----
+            if (args.Length >= 1 && args[0] == "--resolve")
+            {
+                if (args.Length < 2)
+                {
+                    Console.WriteLine("usage: diskindexer.exe --resolve <manifestsDir>");
+                    return 2;
+                }
+                return ResolveMain(args[1]);
+            }
+
             if (args.Length < 2)
             {
                 Console.WriteLine("usage: diskindexer.exe <rootPath> <outDir> [label] [cfgPath]");
+                Console.WriteLine("       diskindexer.exe --resolve <outDir>   (after all disks are enumerated)");
                 Console.WriteLine("  e.g.  diskindexer.exe D:\\ C:\\Manifests");
                 return 2;
             }
@@ -167,11 +195,10 @@ namespace DiskIndexer
             if (!string.IsNullOrEmpty(userLabel)) label = userLabel;   // manual override wins
             Console.WriteLine("Disk label: " + label + "  (identify the disk and its share by this)");
 
-            string resumePath = Path.Combine(outDir, "resume-" + label + ".tsv");
             string errorPath = Path.Combine(outDir, "errors-" + label + ".txt");
 
-            // ---------- Phase 1: enumerate (metadata only) ----------
-            Console.WriteLine("[1/2] Enumerating " + root + " ...");
+            // ---------- Phase 1: enumerate (metadata only, zero file reads) ----------
+            Console.WriteLine("[1/1] Enumerating " + root + " ...");
             List<Rec> recs = new List<Rec>();
             Walk("\\\\?\\" + root, "", recs);
             Dictionary<string, long> stageCount = new Dictionary<string, long>();
@@ -188,93 +215,12 @@ namespace DiskIndexer
                 Console.WriteLine("      {0}: {1} files", sd.Name, c);
             }
 
-            // ---------- Phase 2: hash size-collision candidates only ----------
-            Console.WriteLine("[2/2] Hashing dedup candidates (files sharing their size) ...");
-            Dictionary<long, List<Rec>> bySize = new Dictionary<long, List<Rec>>();
-            foreach (Rec r in recs)
-            {
-                List<Rec> g;
-                if (!bySize.TryGetValue(r.Size, out g)) { g = new List<Rec>(); bySize[r.Size] = g; }
-                g.Add(r);
-            }
-
-            // Resume state: relPath -> sha256.
-            Dictionary<string, string> done = new Dictionary<string, string>();
-            if (File.Exists(resumePath))
-            {
-                foreach (string line in File.ReadAllLines(resumePath))
-                {
-                    int tab = line.IndexOf('\t');
-                    if (tab <= 0) continue;
-                    string p = line.Substring(0, tab).Replace("\\t", "\t");
-                    done[p] = line.Substring(tab + 1);
-                }
-                Console.WriteLine("      Resuming: {0} previously hashed files will be skipped.", done.Count);
-            }
-
-            StreamWriter resume = new StreamWriter(resumePath, true, Encoding.UTF8);
-            resume.AutoFlush = true;   // every completed hash lands on disk immediately: survive crashes AND show progress
-            int hashed = 0, resumed = 0, failures = 0;
-            long processed = 0;
-
-            // Pre-count candidates so progress is visible from the start.
-            long candidates = 0, candidateBytes = 0, totalBytes = 0;
-            foreach (KeyValuePair<long, List<Rec>> kv in bySize)
-            {
-                if (kv.Value.Count < 2) continue;
-                candidates += kv.Value.Count;
-                foreach (Rec r in kv.Value) candidateBytes += r.Size;
-            }
-            foreach (Rec r in recs) totalBytes += r.Size;
-            Console.WriteLine("      Dedup candidates: {0} of {1} files ({2:0.0} of {3:0.0} GB media) need hashing.",
-                candidates, recs.Count, candidateBytes / 1073741824.0, totalBytes / 1073741824.0);
-
-            Stopwatch reportClock = Stopwatch.StartNew();
-            Stopwatch totalClock = Stopwatch.StartNew();
-            foreach (KeyValuePair<long, List<Rec>> kv in bySize)
-            {
-                if (_abort) break;                                   // Ctrl+C: stop hashing, save state below
-                if (kv.Value.Count < 2) continue;            // unique size => cannot be a duplicate
-                foreach (Rec r in kv.Value)
-                {
-                    if (_abort) break;
-                    if (r.Size == 0) { r.Sha256 = EmptySha256; continue; }  // all empty files identical
-                    string prev;
-                    if (done.TryGetValue(r.RelPath, out prev) && prev.Length > 0)
-                    { r.Sha256 = prev; resumed++; continue; }
-                    string err;
-                    string sha = HashFile(root, r.RelPath, out err);
-                    if (sha != null)
-                    {
-                        r.Sha256 = sha;
-                        resume.Write(EscapeTsv(r.RelPath)); resume.Write('\t'); resume.WriteLine(sha);
-                        hashed++;
-                    }
-                    else
-                    {
-                        r.Err = err;
-                        failures++;
-                        _errors.Add("HASH " + r.RelPath + " :: " + err);
-                    }
-                    processed = hashed + failures;
-                    if (reportClock.ElapsedMilliseconds >= 15000)
-                    {
-                        double secs = totalClock.Elapsed.TotalSeconds;
-                        double rate = secs > 0 ? _bytesHashed / 1048576.0 / secs : 0;   // MB/s, new reads only
-                        long remaining = candidateBytes - _bytesHashed;                 // ETA assumes no reused hashes
-                        double eta = rate > 0 ? remaining / 1048576.0 / rate : 0;
-                        int etaMin = (int)(eta / 60); int etaSec = ((int)eta) % 60;
-                        Console.WriteLine("      {0}/{1} candidates ({2:0}%), {3:0.0}/{4:0.0} GB read, {5:0.0} MB/s, ETA ~{6:00}:{7:00}, {8} failed",
-                            processed, candidates, 100.0 * processed / (candidates > 0 ? candidates : 1),
-                            _bytesHashed / 1073741824.0, candidateBytes / 1073741824.0,
-                            rate, etaMin, etaSec, failures);
-                        reportClock.Restart();
-                    }
-                }
-            }
-            resume.Close();
-            Console.WriteLine("      Candidates: {0} ({1:0.0} GB). Newly hashed: {2}. Reused: {3}. Failed: {4}.",
-                candidates, candidateBytes / 1073741824.0, hashed, resumed, failures);
+            // ---------- No hashing in enumerate mode ----------
+            // Dedup decisions need the GLOBAL inventory across all disks (a file
+            // unique on its own disk may duplicate one on another). Run:
+            //     diskindexer.exe --resolve <outDir>
+            // once every disk has been enumerated with all disks attached.
+            Console.WriteLine("      Metadata only: no files read. Next step:  diskindexer.exe --resolve " + outDir);
 
             // ---------- Write one manifest per stage (full rewrite each run) ----------
             foreach (StageDef sd in _stages)
@@ -304,6 +250,488 @@ namespace DiskIndexer
                 Console.WriteLine("Done.");
             if (_errors.Count > 0) Console.WriteLine("  WARNING: {0} errors, see {1}", _errors.Count, errorPath);
             return _errors.Count > 0 ? 1 : 0;
+        }
+
+        // ================= resolve mode: global dedup across all disks =================
+        internal class ManFile
+        {
+            public string Label; public string Root; public string Drive; public string Stage;
+            public string FilePath; public string Scanned;
+            public List<Rec> Recs = new List<Rec>();
+        }
+
+        internal class RRef { public ManFile M; public Rec R; }
+
+        static int ResolveMain(string dir)
+        {
+            Console.CancelKeyPress += delegate(object s, ConsoleCancelEventArgs e)
+            {
+                e.Cancel = true;   // graceful: finish current item, save resume state
+                _abort = true;
+                Console.WriteLine();
+                Console.WriteLine("      Ctrl+C received: stopping after the current item (saving state) ...");
+            };
+
+            // ---------- load all manifests ----------
+            string[] files = Directory.GetFiles(dir, "manifest-*.jsonl");
+            if (files.Length == 0)
+            {
+                Console.WriteLine("No manifest-*.jsonl files in " + dir);
+                return 2;
+            }
+            List<ManFile> mans = new List<ManFile>();
+            foreach (string f in files)
+            {
+                string mid = Path.GetFileNameWithoutExtension(f);    // manifest-<label>-<stage>
+                if (!mid.StartsWith("manifest-")) continue;
+                mid = mid.Substring("manifest-".Length);
+                int lastDash = mid.LastIndexOf('-');
+                if (lastDash < 1) continue;
+                ManFile m = new ManFile();
+                m.Label = mid.Substring(0, lastDash);
+                m.Stage = mid.Substring(lastDash + 1);
+                m.FilePath = f;
+                string[] lines;
+                try { lines = File.ReadAllLines(f); }
+                catch (Exception ex) { Console.WriteLine("ERROR: cannot read " + f + " :: " + ex.Message); return 2; }
+                foreach (string line in lines)
+                {
+                    if (line.Length == 0) continue;
+                    Dictionary<string, string> o;
+                    if (!ParseJsonLine(line, out o))
+                    {
+                        Console.WriteLine("WARN: unparsable line in " + Path.GetFileName(f) + ", skipped");
+                        continue;
+                    }
+                    if (o.ContainsKey("_meta"))
+                    {
+                        m.Root = o.ContainsKey("root") ? o["root"] : null;
+                        m.Drive = o.ContainsKey("drive") ? o["drive"] : null;
+                        m.Scanned = o.ContainsKey("scanned") ? o["scanned"] : null;
+                        continue;
+                    }
+                    Rec r = new Rec();
+                    r.StageName = (o.ContainsKey("stage") && o["stage"] != null) ? o["stage"] : m.Stage;
+                    r.RelPath = o.ContainsKey("path") ? o["path"] : null;
+                    r.Ext = o.ContainsKey("ext") ? o["ext"] : null;
+                    r.Size = o.ContainsKey("size") ? long.Parse(o["size"]) : 0L;
+                    r.Mtime = o.ContainsKey("mtime") ? o["mtime"] : null;
+                    r.Fp = o.ContainsKey("fp") ? o["fp"] : null;
+                    r.Sha256 = o.ContainsKey("sha256") ? o["sha256"] : null;
+                    r.Err = o.ContainsKey("err") ? o["err"] : null;
+                    if (r.RelPath == null) continue;
+                    m.Recs.Add(r);
+                }
+                mans.Add(m);
+            }
+            long totalRecs = 0;
+            Dictionary<string, bool> labelsSeen = new Dictionary<string, bool>(StringComparer.Ordinal);
+            foreach (ManFile m in mans) { totalRecs += m.Recs.Count; labelsSeen[m.Label] = true; }
+            Console.WriteLine("Loaded {0} manifests, {1} records, {2} disks.", mans.Count, totalRecs, labelsSeen.Count);
+
+            // ---------- tier 1: global size collisions across ALL disks ----------
+            Dictionary<long, List<RRef>> bySize = new Dictionary<long, List<RRef>>();
+            foreach (ManFile m in mans)
+                foreach (Rec r in m.Recs)
+                {
+                    List<RRef> g;
+                    if (!bySize.TryGetValue(r.Size, out g)) { g = new List<RRef>(); bySize[r.Size] = g; }
+                    RRef rr = new RRef(); rr.M = m; rr.R = r; g.Add(rr);
+                }
+            List<RRef> colliders = new List<RRef>();
+            foreach (KeyValuePair<long, List<RRef>> kv in bySize)
+                if (kv.Value.Count >= 2) colliders.AddRange(kv.Value);
+            long colliderBytes = 0;
+            foreach (RRef c in colliders) colliderBytes += c.R.Size;
+            Console.WriteLine("Tier 1 - global size-collision candidates: {0} files ({1:0.0} GB) across all disks.",
+                colliders.Count, colliderBytes / 1073741824.0);
+
+            // group colliders per label so each disk is touched in one coherent pass
+            Dictionary<string, List<RRef>> byLabel = new Dictionary<string, List<RRef>>(StringComparer.Ordinal);
+            foreach (RRef c in colliders)
+            {
+                List<RRef> g;
+                if (!byLabel.TryGetValue(c.M.Label, out g)) { g = new List<RRef>(); byLabel[c.M.Label] = g; }
+                g.Add(c);
+            }
+
+            // ---------- tier 2: fingerprint colliders, per attached disk ----------
+            Dictionary<string, Dictionary<string, string>> resumeDone =
+                new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
+            Dictionary<string, StreamWriter> resumeWriters =
+                new Dictionary<string, StreamWriter>(StringComparer.Ordinal);
+            List<string> attached = new List<string>();
+            Stopwatch clock = Stopwatch.StartNew();
+            long pending = 0;
+            foreach (KeyValuePair<string, List<RRef>> kv in byLabel)
+            {
+                if (_abort) break;
+                string label = kv.Key;
+                string root = kv.Value[0].M.Root;
+                if (root == null || !DiskAttached(root, kv.Value))
+                {
+                    Console.WriteLine("Disk {0}: not attached (or sample check failed) - {1} candidates pending. Attach it and re-run --resolve.", label, kv.Value.Count);
+                    pending += kv.Value.Count;
+                    continue;
+                }
+                attached.Add(label);
+                Dictionary<string, string> done = LoadResume(Path.Combine(dir, "resume-" + label + ".tsv"));
+                resumeDone[label] = done;
+                StreamWriter rw = new StreamWriter(Path.Combine(dir, "resume-" + label + ".tsv"), true, new UTF8Encoding(false));
+                rw.AutoFlush = true;   // survive crashes: every result lands on disk immediately
+                resumeWriters[label] = rw;
+                int reused = 0, fresh = 0, failed = 0;
+                foreach (RRef c in kv.Value)
+                {
+                    if (_abort) break;
+                    Rec r = c.R;
+                    if (r.Size == 0)
+                    {
+                        // all empty files are trivially identical, never read them
+                        r.Sha256 = EmptySha256;
+                        r.Fp = "sha256:" + EmptySha256;
+                        continue;
+                    }
+                    if (r.Fp != null) { reused++; continue; }   // manifest already resolved by an earlier pass
+                    string prev;
+                    if (done.TryGetValue(r.RelPath, out prev) && prev.Length > 0)
+                    {
+                        ApplyResumeValue(r, prev);
+                        reused++;
+                        continue;
+                    }
+                    string err;
+                    string fp = FingerprintFile(root, r.RelPath, r.Size, out err);
+                    if (fp != null)
+                    {
+                        r.Fp = fp;
+                        if (fp.StartsWith("sha256:")) r.Sha256 = fp.Substring(7);
+                        rw.Write(EscapeTsv(r.RelPath)); rw.Write('\t'); rw.WriteLine(fp);
+                        fresh++;
+                    }
+                    else
+                    {
+                        r.Err = err;
+                        failed++;
+                        _errors.Add("FINGERPRINT " + label + " " + r.RelPath + " :: " + err);
+                    }
+                    if (clock.ElapsedMilliseconds >= 15000)
+                    {
+                        Console.WriteLine("      {0}: fingerprinted {1}/{2} candidates ({3:0.0} GB read) ...",
+                            label, reused + fresh, kv.Value.Count, _bytesHashed / 1073741824.0);
+                        clock.Restart();
+                    }
+                }
+                Console.WriteLine("Disk {0}: fingerprinted {1} candidates (reused {2}), failed {3}.", label, fresh, reused, failed);
+            }
+
+            // ---------- tier 3: full hash for probable duplicates only ----------
+            Dictionary<string, List<RRef>> byFp = new Dictionary<string, List<RRef>>(StringComparer.Ordinal);
+            foreach (RRef c in colliders)
+            {
+                if (c.R.Fp == null) continue;
+                string key = c.R.Size + "|" + c.R.Fp;
+                List<RRef> g;
+                if (!byFp.TryGetValue(key, out g)) { g = new List<RRef>(); byFp[key] = g; }
+                g.Add(c);
+            }
+            List<RRef> needFull = new List<RRef>();
+            foreach (KeyValuePair<string, List<RRef>> kv in byFp)
+                if (kv.Value.Count >= 2)
+                    foreach (RRef c in kv.Value)
+                        if (c.R.Fp.StartsWith("p64:") && c.R.Sha256 == null) needFull.Add(c);
+            needFull.Sort(delegate(RRef a, RRef b)
+            {
+                int c = string.CompareOrdinal(a.M.Label, b.M.Label);
+                if (c != 0) return c;
+                return string.CompareOrdinal(a.R.RelPath, b.R.RelPath);
+            });
+            long fullBytes = 0;
+            foreach (RRef c in needFull) fullBytes += c.R.Size;
+            Console.WriteLine("Tier 3 - probable duplicates to confirm with a full hash: {0} files ({1:0.0} GB).",
+                needFull.Count, fullBytes / 1073741824.0);
+            clock.Restart();
+            long fullDone = 0, fullReused = 0, fullFail = 0;
+            foreach (RRef c in needFull)
+            {
+                if (_abort) break;
+                Rec r = c.R;
+                string root = c.M.Root;
+                Dictionary<string, string> done;
+                if (resumeDone.TryGetValue(c.M.Label, out done))
+                {
+                    string prev;
+                    if (done.TryGetValue(r.RelPath, out prev) && prev.StartsWith("sha256:"))
+                    {
+                        r.Sha256 = prev.Substring(7);
+                        fullReused++;
+                        continue;
+                    }
+                }
+                string err;
+                string sha = HashFile(root, r.RelPath, out err);
+                if (sha != null)
+                {
+                    r.Sha256 = sha;
+                    fullDone++;
+                    StreamWriter rw;
+                    if (resumeWriters.TryGetValue(c.M.Label, out rw))
+                    {
+                        rw.Write(EscapeTsv(r.RelPath)); rw.Write('\t'); rw.WriteLine("sha256:" + sha);
+                    }
+                }
+                else
+                {
+                    r.Err = err;
+                    fullFail++;
+                    _errors.Add("FULLHASH " + c.M.Label + " " + r.RelPath + " :: " + err);
+                }
+                if (clock.ElapsedMilliseconds >= 15000)
+                {
+                    Console.WriteLine("      confirming: {0}/{1} done ({2:0.0} GB read), {3} failed ...",
+                        fullDone + fullReused, needFull.Count, _bytesHashed / 1073741824.0, fullFail);
+                    clock.Restart();
+                }
+            }
+            foreach (KeyValuePair<string, StreamWriter> kv in resumeWriters) kv.Value.Close();
+
+            // ---------- duplicate statistics (name is a REPORT signal, never a criterion) ----------
+            long dupGroups = 0, dupFiles = 0, sameNameGroups = 0, unconfirmed = 0;
+            foreach (KeyValuePair<string, List<RRef>> kv in byFp)
+            {
+                if (kv.Value.Count < 2) continue;
+                dupGroups++;
+                dupFiles += kv.Value.Count - 1;
+                string winnerName = NameOf(kv.Value[0].R.RelPath);
+                bool allSame = true;
+                foreach (RRef c in kv.Value)
+                    if (NameOf(c.R.RelPath) != winnerName) { allSame = false; break; }
+                if (allSame) sameNameGroups++;
+                foreach (RRef c in kv.Value)
+                    if (c.R.Sha256 == null) { unconfirmed++; break; }
+            }
+            if (dupGroups > 0)
+                Console.WriteLine("Duplicate groups: {0} groups, {1} duplicate files. {2:0}% of groups share identical names. Unconfirmed: {3} groups.",
+                    dupGroups, dupFiles, 100.0 * sameNameGroups / dupGroups, unconfirmed);
+
+            // ---------- rewrite manifests with fp/sha256 filled in ----------
+            int rewritten = 0;
+            foreach (ManFile m in mans)
+            {
+                StringBuilder meta = new StringBuilder(220);
+                meta.Append("{\"_meta\":1,\"disk\":").Append(Json(m.Label));
+                meta.Append(",\"drive\":").Append(Json(m.Drive != null ? m.Drive : ""));
+                meta.Append(",\"root\":").Append(Json(m.Root != null ? m.Root : ""));
+                meta.Append(",\"stage\":").Append(Json(m.Stage));
+                meta.Append(",\"scanned\":").Append(Json(m.Scanned != null ? m.Scanned : ""));
+                meta.Append(",\"resolved\":").Append(Json(DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"))).Append("}");
+                WriteManifest(m.FilePath, m.Recs, m.Stage, meta.ToString());
+                rewritten++;
+            }
+
+            using (StreamWriter w = new StreamWriter(Path.Combine(dir, "resolve-errors.txt"), false, new UTF8Encoding(false)))
+                foreach (string e in _errors) w.WriteLine(e);
+
+            if (pending > 0) Console.WriteLine("PENDING: {0} candidates on detached disks. Attach them and re-run --resolve.", pending);
+            if (unconfirmed > 0) Console.WriteLine("WARNING: {0} duplicate group(s) not content-confirmed. The puller will refuse until they are resolved (attach disks, re-run).", unconfirmed);
+            if (_abort) Console.WriteLine("Stopped by user: all progress saved in resume files. Re-run --resolve to continue.");
+            else Console.WriteLine("Resolve complete. Manifests rewritten: " + rewritten + ".");
+            return (pending > 0 || _errors.Count > 0 || unconfirmed > 0) ? 1 : 0;
+        }
+
+        // fingerprint: 128KB head+tail partial; files <= 128KB are fully hashed for free.
+        // head-only would be unsafe: camera JPEGs share near-identical EXIF headers; the
+        // tail (end of compressed data) is what disambiguates. The size is a third witness.
+        static string FingerprintFile(string root, string relPath, long size, out string err)
+        {
+            err = null;
+            string plain = root + "\\" + relPath;
+            string firstErr;
+            string fp = TryFingerprint(plain, size, out firstErr);
+            if (fp == null) fp = TryFingerprint("\\\\?\\" + plain, size, out firstErr);   // long-path fallback
+            if (fp == null) err = firstErr;
+            return fp;
+        }
+
+        static string TryFingerprint(string path, long size, out string err)
+        {
+            err = null;
+            const int part = 64 * 1024;
+            try
+            {
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+                    FileShare.Read | FileShare.Write | FileShare.Delete))
+                using (SHA256 sha = SHA256.Create())
+                {
+                    if (fs.Length != size) { err = "size changed since enumeration"; return null; }
+                    byte[] buf = new byte[part];
+                    if (size <= 2 * part)
+                    {
+                        long total = 0; int n;
+                        while ((n = fs.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            _bytesHashed += n;
+                            sha.TransformBlock(buf, 0, n, null, 0);
+                            total += n;
+                        }
+                        if (total != size) { err = "read incomplete"; return null; }
+                        sha.TransformFinalBlock(buf, 0, 0);
+                        return "sha256:" + Hex(sha.Hash);
+                    }
+                    int head = fs.Read(buf, 0, part);
+                    _bytesHashed += head;
+                    sha.TransformBlock(buf, 0, head, null, 0);
+                    fs.Seek(-part, SeekOrigin.End);
+                    int tail = fs.Read(buf, 0, part);
+                    _bytesHashed += tail;
+                    sha.TransformBlock(buf, 0, tail, null, 0);
+                    sha.TransformFinalBlock(buf, 0, 0);
+                    return "p64:" + Hex(sha.Hash);
+                }
+            }
+            catch (Exception ex)
+            {
+                err = ex.Message.Replace('\r', ' ').Replace('\n', ' ');
+                return null;
+            }
+        }
+
+        // Guard against reused drive letters: a majority of sample records
+        // (path exists + exact size) must match before the disk is trusted.
+        static bool DiskAttached(string root, List<RRef> refs)
+        {
+            int tested = 0, matched = 0;
+            int step = Math.Max(1, refs.Count / 5);
+            for (int i = 0; i < refs.Count && tested < 5; i += step)
+            {
+                Rec r = refs[i].R;
+                if (r.RelPath == null) continue;
+                tested++;
+                try
+                {
+                    FileInfo fi = new FileInfo(root + "\\" + r.RelPath);
+                    if (fi.Exists && fi.Length == r.Size) matched++;
+                }
+                catch { }
+            }
+            return tested > 0 && matched * 2 > tested;
+        }
+
+        static void ApplyResumeValue(Rec r, string v)
+        {
+            if (v.StartsWith("sha256:")) { r.Fp = v; r.Sha256 = v.Substring(7); }
+            else if (v.StartsWith("p64:")) { r.Fp = v; }
+            else { r.Sha256 = v; r.Fp = "sha256:" + v; }   // legacy entries from pre-fingerprint runs
+        }
+
+        static Dictionary<string, string> LoadResume(string path)
+        {
+            Dictionary<string, string> d = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (!File.Exists(path)) return d;
+            foreach (string line in File.ReadAllLines(path))
+            {
+                int tab = line.IndexOf('\t');
+                if (tab <= 0) continue;
+                d[line.Substring(0, tab).Replace("\\t", "\t")] = line.Substring(tab + 1);
+            }
+            return d;
+        }
+
+        static string NameOf(string relPath)
+        {
+            if (relPath == null) return "";
+            int bs = relPath.LastIndexOf('\\');
+            return bs < 0 ? relPath : relPath.Substring(bs + 1);
+        }
+
+        static string Hex(byte[] hh)
+        {
+            StringBuilder sb = new StringBuilder(hh.Length * 2);
+            foreach (byte b in hh) sb.Append(b.ToString("x2"));
+            return sb.ToString();
+        }
+
+        // Minimal JSON reader for OUR OWN manifest lines: flat object, string
+        // values, integers, null, booleans. Not a general-purpose JSON parser.
+        static bool ParseJsonLine(string s, out Dictionary<string, string> o)
+        {
+            o = null;
+            if (s == null || s.Length < 2 || s[0] != '{') return false;
+            Dictionary<string, string> d = new Dictionary<string, string>(StringComparer.Ordinal);
+            int i = 1;
+            while (true)
+            {
+                while (i < s.Length && s[i] == ' ') i++;
+                if (i >= s.Length) return false;
+                if (s[i] == '}') { i++; break; }
+                if (s[i] != '"') return false;
+                string key;
+                if (!ReadString(s, ref i, out key)) return false;
+                while (i < s.Length && s[i] == ' ') i++;
+                if (i >= s.Length || s[i] != ':') return false;
+                i++;
+                while (i < s.Length && s[i] == ' ') i++;
+                if (i >= s.Length) return false;
+                char c = s[i];
+                string val;
+                if (c == '"') { if (!ReadString(s, ref i, out val)) return false; }
+                else if (c == 'n') { if (i + 4 > s.Length || s.Substring(i, 4) != "null") return false; i += 4; val = null; }
+                else if (c == 't') { if (i + 4 > s.Length || s.Substring(i, 4) != "true") return false; i += 4; val = "true"; }
+                else if (c == 'f') { if (i + 5 > s.Length || s.Substring(i, 5) != "false") return false; i += 5; val = "false"; }
+                else
+                {
+                    int start = i;
+                    while (i < s.Length && s[i] != ',' && s[i] != '}' && s[i] != ' ') i++;
+                    if (i == start) return false;
+                    val = s.Substring(start, i - start);
+                }
+                d[key] = val;
+                while (i < s.Length && s[i] == ' ') i++;
+                if (i >= s.Length) return false;
+                if (s[i] == ',') { i++; continue; }
+                if (s[i] == '}') { i++; break; }
+                return false;
+            }
+            o = d;
+            return true;
+        }
+
+        static bool ReadString(string s, ref int i, out string val)
+        {
+            val = null;
+            i++;   // skip opening quote
+            StringBuilder b = new StringBuilder();
+            while (i < s.Length)
+            {
+                char c = s[i];
+                if (c == '"') { i++; val = b.ToString(); return true; }
+                if (c == '\\')
+                {
+                    i++;
+                    if (i >= s.Length) return false;
+                    char e = s[i];
+                    switch (e)
+                    {
+                        case '"': b.Append('"'); break;
+                        case '\\': b.Append('\\'); break;
+                        case '/': b.Append('/'); break;
+                        case 'n': b.Append('\n'); break;
+                        case 'r': b.Append('\r'); break;
+                        case 't': b.Append('\t'); break;
+                        case 'b': b.Append('\b'); break;
+                        case 'f': b.Append('\f'); break;
+                        case 'u':
+                            if (i + 4 >= s.Length) return false;
+                            b.Append((char)Convert.ToInt32(s.Substring(i + 1, 4), 16));
+                            i += 4;
+                            break;
+                        default: return false;
+                    }
+                    i++;
+                }
+                else { b.Append(c); i++; }
+            }
+            return false;
         }
 
         // ---------- config ----------
@@ -473,10 +901,7 @@ namespace DiskIndexer
                         sha.TransformBlock(buf, 0, n, null, 0);
                     }
                     sha.TransformFinalBlock(buf, 0, 0);
-                    byte[] hh = sha.Hash;
-                    StringBuilder sb = new StringBuilder(64);
-                    for (int i = 0; i < hh.Length; i++) sb.Append(hh[i].ToString("x2"));
-                    return sb.ToString();
+                    return Hex(sha.Hash);
                 }
             }
             catch (Exception ex)
@@ -500,6 +925,8 @@ namespace DiskIndexer
                     sb.Append("\"ext\":").Append(Json(r.Ext)).Append(",");
                     sb.Append("\"size\":").Append(r.Size).Append(",");
                     sb.Append("\"mtime\":").Append(Json(r.Mtime)).Append(",");
+                    if (r.Fp != null) sb.Append("\"fp\":").Append(Json(r.Fp)).Append(",");
+                    else sb.Append("\"fp\":null,");
                     if (r.Sha256 != null) sb.Append("\"sha256\":").Append(Json(r.Sha256)).Append(",");
                     else sb.Append("\"sha256\":null,");
                     if (r.Err != null) sb.Append("\"err\":").Append(Json(r.Err));

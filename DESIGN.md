@@ -1,205 +1,378 @@
-# Windows Disk Migration Runbook
 
-Move family photos and videos off old Windows hard disks onto a new external
-exFAT harddisk, via a Linux machine, with a hash-verified, duplicate-free,
-EXIF-organized result. Two tools: **diskindexer.exe** (Windows, C#) and
-**diskpuller.py** (Linux, Python), plus one shared config: **mediatypes.cfg**.
+# DESIGN — Windows Media Disk Migration
+
+Migrate family photos and videos from old Windows hard disks to a new external
+exFAT harddisk via a Linux machine: hash-verified, duplicate-free, organized by
+EXIF date, fully indexed in SQLite.
+
+**Status:** implemented and tested (Python side: end-to-end on synthetic data;
+C# side: reviewed for C# 5 / in-box `csc.exe` compatibility, not
+compile-tested, see T1).
+
+## 1. Scope
+
+In scope: camera/phone captures (JPEG, HEIC, camera RAW, TIFF scans; MOV, AVI,
+MP4, AVCHD, DV-family video), dedup by content hash, EXIF-date organization,
+integrity verification, provenance tracking, crash resumability on both sides.
+
+Out of scope (deliberate): screenshots and downloads (PNG, BMP, GIF, WebP, PSD;
+MKV, WebM, FLV, VOB), backup of system files, writing anything to source disks
+(all source access is read-only).
+
+## 2. Architecture
+
+Indexing happens on Windows because the fragile part, reading old NTFS disks,
+belongs to the OS that wrote them. Linux receives a complete manifest and pulls
+only the files worth keeping.
 
 ```mermaid
-flowchart LR
-    A[Windows PC<br/>diskindexer.exe] -->|JSONL manifests<br/>one per stage| B[Linux box]
-    B -->|SMB read-only pull<br/>dedup-aware| A
-    B --> C[exFAT external disk<br/>one folder per stage]
-    C --> D[exiftool + ffprobe<br/>on local copies]
-    D --> E[index.db + duplicates.csv]
+flowchart TD
+  subgraph WIN["Windows PC"]
+    W1["diskindexer.exe<br/>enumerate per disk<br/>(metadata only, no reads)"] --> W3["JSONL manifests<br/>one per stage"]
+    W3 --> W2["diskindexer.exe --resolve<br/>GLOBAL dedup, all disks attached:<br/>tier1 size - tier2 128KB fp - tier3 full sha"]
+    W2 --> W3
+  end
+  subgraph LIN["Linux box"]
+    L1["diskpuller.py pull<br/>dedup-aware, verified"] --> L2["diskpuller.py finalize<br/>exiftool / ffprobe"]
+    L2 --> L3["index.db + duplicates.csv"]
+  end
+  W3 --> L1
+  S1["old NTFS disks<br/>(read-only SMB shares)"] -->|bytes, once per unique file| L1
+  L1 --> D1["external exFAT disk<br/>one folder per stage"]
+  L2 --> D1
 ```
 
----
+Key timing property: dedup decisions are complete before any media bytes cross
+the network, so duplicate content is never transferred.
 
-## 1. Configure what gets indexed: mediatypes.cfg
+## 3. Components
 
-One text file decides which files count, on **both machines**. Each `[section]`
-is a *stage* with its own manifest file and its own folder on the archive:
+| File | Runs on | Role |
+| --- | --- | --- |
+| `indexer/diskindexer.cs` | Windows | Enumerate configured stages, hash dedup candidates, write JSONL manifests. Zero install: compiles with the .NET Framework `csc.exe` already on the machine (C# 5 compatible). |
+| `puller/diskpuller.py` | Linux | `pull`: verified, resumable, dedup-aware copy from SMB. `finalize`: metadata pass, EXIF-date reorganize, SQLite build. Python 3.8+, standard library only. |
+| `mediatypes.cfg` | both | Stage definitions (extensions + handler). Must stay identical on both machines. |
+| `RUNBOOK.md` | both | Operational procedure, start to finish. |
+| `DESIGN.md` | (this file) | Design rationale and test procedures. |
 
-| Key | Meaning |
-| --- | --- |
-| `tool` | `exif` (photos: exiftool + date folders), `video` (ffprobe + date folders), or `none` (copied and indexed only, e.g. archives) |
-| `extensions` | space-separated, no dot, case-insensitive; if two stages claim one, the first wins |
+## 4. Data contracts
 
-The default stages are chosen for securing family albums: **camera/phone
-captures only**. Photos: JPG/JPEG, HEIC/HEIF (iPhone), camera RAW (CR2, NEF,
-ARW, DNG...), TIFF (flatbed album scans). Clips: MOV (iPhone), AVI, MP4, AVCHD
-(MTS/M2TS), DV/MOD/TOD (tape camcorders). Deliberately **not** indexed: PNG,
-BMP, GIF, WebP, PSD (screenshots/exports) and MKV/WebM/FLV/VOB (downloaded or
-ripped video).
+**Manifest** (`manifest-<label>-<stage>.jsonl`, UTF-8, one object per line):
 
-- Want PNG back anyway? Add `png` to `[photos]`.
-- Want archive analysis later? Remove the `;` in front of the `[archives]`
-  section (zip/rar/7z) and re-index. It flows through the same pipeline with
-  `tool = none`.
-- **Keep the file identical on both machines**: Windows decides what to index
-  with it, Linux decides how to handle each stage with it.
-
-## 2. On the Windows PC: build and run the indexer
-
-1. Save the C# source as `diskindexer.cs` and the config as `mediatypes.cfg`
-   in a folder, e.g. `C:\Manifests`.
-2. Open a **Command Prompt** (no Visual Studio, no installs needed) and compile:
-
-   ```
-   C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /out:diskindexer.exe diskindexer.cs
-   ```
-
-3. Run once per disk, from the folder containing `mediatypes.cfg`:
-
-   ```
-   diskindexer.exe D:\ C:\Manifests
-   diskindexer.exe E:\ C:\Manifests
-   ```
-
-What you get in `C:\Manifests` per disk:
-
-| File | Meaning |
-| --- | --- |
-| `manifest-<label>-<stage>.jsonl` | one per stage (photos/clips/...): path, size, mtime, sha256 (if dedup candidate) |
-| `resume-<label>.tsv` | hashing progress, enables crash-safe resume |
-| `errors-<label>.txt` | any file or folder that could not be read |
-
-- `<label>` is drive letter + NTFS volume serial (e.g. `D-4A1B2C3D`), so two
-  disks that both used letter `D:` can never be mixed up.
-- Only files whose **size is shared with another file** get hashed (identical
-  content always has identical size, so no duplicate can be missed). This cuts
-  disk reads dramatically and is gentle on old drives.
-- If the scan is interrupted, just run the same command again: enumeration
-  redone in minutes, previously hashed files skipped.
-- Everything not listed in `mediatypes.cfg` is ignored completely, as are
-  `$RECYCLE.BIN`, junctions and system folders.
-- Without `mediatypes.cfg` present, the indexer uses built-in defaults that
-  match the config's default stages.
-
-## 3. Share each disk read-only
-
-On the Windows PC, for each disk: right-click the drive → **Properties** →
-**Sharing** → **Advanced Sharing** → tick *Share this folder* → **Permissions** →
-give your user **Read** only, and untick everything else. Note the share name
-(one share per disk, e.g. `OldDiskD`).
-
-## 4. On the Linux box: preparation (once)
-
-```bash
-sudo apt install cifs-utils exiftool ffmpeg exfatprogs python3
+```json
+{"stage":"photos","path":"Users\\asgeir\\Pictures\\IMG_001.jpg","ext":"jpg",
+ "size":3041255,"mtime":"2011-07-15T10:00:00Z","fp":"p64:9f2a...c1",
+ "sha256":null,"err":null}
 ```
 
-Format the external harddisk as **exFAT** (works on Linux, Mac and Windows):
-replace `/dev/sdX` with the correct device, double-check with `lsblk` first!
+The **first line is a `_meta` header** (consumers skip any record containing
+`_meta`):
 
-```bash
-sudo mkfs.exfat -L "MediaArchive" /dev/sdX1
+```json
+{"_meta":1,"disk":"D-4A1B2C3D","drive":"D:","root":"D:\\","stage":"photos",
+ "scanned":"2026-12-17T00:40:00Z","resolved":"2026-12-17T01:30:00Z"}
 ```
 
-Create a credentials file `/etc/smb.cred` (mode 600):
+The puller locates each disk's mounted share by **fingerprint**: sample
+records (path + exact size) are probed against `--src-root` and its
+subdirectories; the directory where a majority of samples match is that disk.
+Share and mount names are irrelevant, CIFS cannot expose a Windows volume
+serial, so content identity is used instead.
 
-```
-username=yourwindowsuser
-password=yourwindowspassword
-```
+- `path`: relative to the disk root, backslash separators, JSON-escaped.
+- `fp` (fingerprint): `null` for files never opened (unique size across the
+  whole inventory); `"sha256:<hex>"` for files fully hashed (all files <= 128 KB
+  whose size collides, plus confirmed large duplicates); `"p64:<hex>"` for the
+  128 KB partial fingerprint (head 64 KB + tail 64 KB) of larger colliders.
+- `sha256`: full content hash, `null` until confirmed. Zero-byte files get the
+  SHA-256 of empty input
+  (`e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`)
+  without being read.
+- `err`: fingerprint/hash error text, or `null`. A file with `err` is still
+  copied later; it just cannot be dedup-checked.
+- `<label>`: drive letter + NTFS volume serial (e.g. `D-4A1B2C3D`). Two
+  physical disks that both carried letter `D:` can never be confused.
 
-Copy the manifest files **and the same mediatypes.cfg** from the Windows PC:
+**Resume file** (`resume-<label>.tsv`): `escaped-relpath<TAB>value`, appended
+after every successful fingerprint or full hash (`value` = `p64:<hex>`,
+`sha256:<hex>`, or a legacy bare hex from pre-fingerprint runs). A crash loses
+at most the line in flight.
 
-```bash
-scp user@windows-pc:'C:/Manifests/manifest-*.jsonl' /srv/manifests/
-scp user@windows-pc:'C:/Manifests/mediatypes.cfg' /srv/manifests/
-```
+**State file** (`copied.jsonl`, Linux): one JSON object per copied file:
+`{disk, src, dst, sha256, fp, size, mtime, stage, ext}`. The sha256 is ALWAYS
+computed during the copy (the bytes are in RAM anyway) and verified against the
+manifest when it has one, so the archive ends with a complete verified hash
+registry. Append-only; a torn last line after a crash is ignored on reload
+(the interrupted copy is redone via the `.part` retry).
 
-## 5. Per disk: mount and pull
+**Duplicates report** (`duplicates.csv`):
+`winner_disk, winner_src, dup_disk, dup_src, size, sha256, confirmed, same_name`.
+`confirmed` is `yes` (full-hash proven) or `fp-only` (partial-fingerprint
+evidence, only possible with `--allow-unconfirmed`). `same_name` is a
+human-review signal, never a matching criterion: renames are the most common
+duplicate pattern, so filenames cannot participate in matching. Cross-disk
+duplicates (content pulled by an earlier run) are recorded with winner
+`(pulled-earlier)`.
 
-Mount each disk's share anywhere under a parent directory, e.g. `/mnt/shares`.
-The share name and mount folder name do **not** matter: the puller identifies
-which share is which disk by fingerprint (sample paths + exact sizes from the
-manifest), so `//windows-pc/OldDiskD` can be mounted as `/mnt/shares/disk1`.
-
-```bash
-sudo mkdir -p /mnt/shares/disk1
-sudo mount -t cifs //windows-pc/OldDiskD /mnt/shares/disk1 \
-  -o credentials=/etc/smb.cred,vers=3.0,uid=$USER,gid=$USER,ro
-# repeat for each disk: disk2, disk3, ...
-
-mkdir -p /mnt/archive            # external exFAT disk, auto-mounted or mount it
-python3 diskpuller.py pull \
-  --manifest '/srv/manifests/manifest-*.jsonl' \
-  --src-root /mnt/shares \
-  --dest /mnt/archive \
-  --state /srv/state/copied.jsonl
-```
-
-One command covers every mounted disk at once. The puller prints the mapping it
-found (`Disk D-4A1B2C3D -> /mnt/shares/disk1`) before copying starts; a disk
-whose share is not mounted is skipped with a clear error, the rest still pull.
-
-What happens:
-
-- Each manifest is self-describing: its first line is a `_meta` header with the
-  disk label, drive letter, scan time and stage.
-- Duplicates are resolved **before** anything is pulled (winner = shortest
-  original path), also **across disks**. Duplicate bytes never cross the network.
-- Each file is streamed while a SHA-256 is computed inline; size is always
-  verified, the hash too whenever the manifest has one.
-- Files land under `/mnt/archive/<stage>/<year>/<year-month>/` using the
-  file's mtime, written to a `.part` name and atomically renamed, so a crash
-  never leaves a fake complete copy.
-- Interrupted? Re-run the same command: already-copied files are skipped.
-- A file that already exists from an earlier disk (same hash) is not copied
-  again, and is recorded in `duplicates.csv` instead.
-
-After the last disk: unmount, and give the disks a rest.
-
-## 6. Finalize: EXIF-date folders, metadata, index
-
-```bash
-python3 diskpuller.py finalize \
-  --dest /mnt/archive \
-  --state /srv/state/copied.jsonl \
-  --db /srv/index.db \
-  --cfg /srv/manifests/mediatypes.cfg
-```
-
-- `exiftool` reads the local photos (fast, no network): files move into folders
-  by their **EXIF date**; those without usable EXIF stay in their mtime folder
-  (shown as `kept` in the summary).
-- `ffprobe` extracts codec, resolution, duration and creation time for clips;
-  clips without a creation date stay on mtime folders.
-- Stages with `tool = none` (archives) are indexed as-is.
-- Keep `index.db` on the Linux machine's own disk, not on the exFAT drive.
-
-Result on the external disk:
-
-```
-MediaArchive/
-  photos/2011/2011-07/IMG_4821.JPG
-  clips/2014/2014-03/holiday.mov
-  archives/2015/2015-01/backup.zip        ← only if you enabled [archives]
-  duplicates.csv        ← every discarded duplicate path, and what won
-  pull-errors.jsonl     ← every file that failed, with the reason
-```
-
-Useful index queries:
+**Index** (`index.db`, SQLite, kept off exFAT):
 
 ```sql
-SELECT count(*) FROM files;                          -- total media kept
-SELECT sum(size)/1e9 FROM files;                      -- GB on disk
-SELECT * FROM files WHERE stage='photos' AND taken LIKE '2009%';
-SELECT dup_src FROM duplicates WHERE sha256 = (SELECT sha256 FROM files WHERE dst LIKE '%IMG_4821%');
+CREATE TABLE files(
+  dst TEXT PRIMARY KEY, stage TEXT, ext TEXT, size INTEGER, sha256 TEXT, fp TEXT,
+  src TEXT, disk TEXT, mtime TEXT, taken TEXT,
+  make TEXT, model TEXT, width INTEGER, height INTEGER,
+  duration_s REAL, codec TEXT);
+CREATE TABLE duplicates(
+  winner_disk TEXT, winner_src TEXT, dup_disk TEXT, dup_src TEXT,
+  size INTEGER, sha256 TEXT, confirmed TEXT, same_name TEXT);
+CREATE INDEX idx_files_sha ON files(sha256);
 ```
 
-## 7. Troubleshooting
+## 5. Design decisions and rationale
 
-- **"SHA-256 mismatch"** in `pull-errors.jsonl`: the source changed between
-  index and pull (or a flaky disk). Re-run the indexer for that disk, then pull
-  again.
-- **Mount fails with `vers=3.0`**: the share name or firewall is wrong; Windows
-  10 supports SMB3, so it is not the protocol.
-- **Read errors on the Windows side** (`errors-*.txt` growing, disk clicking):
-  stop. That disk gets the `ddrescue` treatment first, from a live Linux USB.
-- **A stage is missing on the Linux side** (`WARN: stage '...' not in config`):
-  the Linux `mediatypes.cfg` differs from the Windows one; copy it over.
-- **exFAT**: no journal, always eject/unmount cleanly before unplugging.
+1. **Index on Windows, pull on Linux.** Each side does what its OS is best at:
+   Windows reads its own NTFS natively (its USB stack cannot drive the new
+   external disk); Linux writes exFAT and runs the tooling. The manifest is
+   the contract between them.
+2. **JSONL, not SQLite, on the Windows side.** Append-only line files are
+   crash-proof by construction: a torn last line is the only possible damage.
+   SQLite on a machine that may bluescan mid-write is the failure we designed
+   around. SQLite appears only at the end, built on Linux.
+3. **Enumerate with `FindFirstFileEx`** (`FindExInfoBasic`, `LARGE_FETCH`,
+   `\\?\` long-path prefix), skipping reparse points (junction/symlink loops,
+   OneDrive placeholders) and system directories. Enumeration is metadata-only
+   and completes in minutes even on full disks.
+4. **Three-tier dedup on the GLOBAL inventory** (per-disk hashing was the
+   original design; it was wrong, and the flaw was caught before any real
+   migration): duplicates live ACROSS disks, so a file unique on its own disk
+   may still be a duplicate of a file on another. The `--resolve` step loads
+   every manifest at once and applies cheapest evidence first:
+   - tier 1: size (free, from enumeration; unique across the whole inventory
+     => provably no duplicate, file never opened at all)
+   - tier 2: 128 KB fingerprint (head 64 KB + tail 64 KB), only for global
+     size-colliders. Files <= 128 KB are fully hashed by the same read.
+     Head-only would be unsafe: camera JPEGs share near-identical EXIF
+     headers; the tail (end of compressed data) disambiguates. Per-file cost
+     is dominated by the tail seek (10-15 ms), not bytes, so shrinking the
+     window buys nothing.
+   - tier 3: full SHA-256, only for files whose (size + fingerprint) still
+     collides: probable duplicates, confirmed with certainty.
+   Filename is deliberately excluded from matching (renames are the most
+   common duplicate pattern); it is reported in duplicates.csv instead.
+5. **Resumable resolve** via the append-only resume file (fingerprints and
+   full hashes). Re-running `--resolve` reuses everything and reports per-disk
+   pending work; a disk swapped out mid-inventory is detected by a sample
+   fingerprint check (paths + sizes), which also guards against reused drive
+   letters.
+6. **Dedup before transfer; winner = shortest original path** (tie-break:
+   lexicographic). Usually the "original" location beats `Copy of Copy of`.
+   Losers are recorded, never transferred. Groups form across ALL disks;
+   content already pulled by an earlier run is also skipped (state fingerprint
+   and SHA indexes). **Strict gate**: the puller refuses probable-but-
+   unconfirmed duplicate groups (`--allow-unconfirmed` overrides and marks
+   them `fp-only` in the report).
+7. **One network pass per unique file, inline hashing.** The puller streams
+   source to destination while computing SHA-256; size is always verified, the
+   full hash ALWAYS computed (and checked against the manifest when it has
+   one), closing the verification asymmetry for every transferred file at
+   zero extra I/O. Writes go to `<dst>.part` and are
+   atomically renamed, so a crash never leaves a partial file posing as a copy.
+8. **Metadata extraction after the copy, on Linux local disks.** Separation of
+   failure profiles: the manifest must be exhaustive (walker never fails on one
+   file), metadata is best-effort (a missing EXIF tag is a shrug). exiftool's
+   own hash feature (`ImageDataHash`) covers raw image payloads only, not whole
+   files or videos, and a corrupt file can hang a format parser, so no parser
+   ever sits in the manifest loop. Dedup-first also means metadata is extracted
+   only for kept files, typically 20 to 40 percent fewer.
+9. **exFAT destination** (Windows/Mac/Linux interop, files over 4 GB). No
+   journal: always unmount cleanly. SQLite index and state files live on the
+   Linux machine, never on exFAT.
+10. **Config-driven stages** (`mediatypes.cfg`): each stage has a handler
+    (`exif`, `video`, `none`) and an extension list; first stage claiming an
+    extension wins. Defaults target family captures: PNG/screenshots and
+    downloaded/ripped video are not indexed. Archives (zip/rar/7z) ship
+    commented out for a later analysis pass.
+11. **Source integrity**: shares mounted read-only, guest access off,
+    credentials in a 600-mode file, SMB3. The puller never writes to the share.
+12. **Two duplicate populations, one tool each.** Byte-identical duplicates
+    are handled by the migration pipeline with certainty. Near-duplicates
+    (same photo, different bytes: re-encoded WhatsApp copies, in-place EXIF
+    edits, resaves) cannot be caught by ANY hashing scheme, because their
+    bytes differ; an exact byte-copy never changes size, so a "same photo,
+    different size" pair is by definition a modified file. Those are handled
+    post-migration on the Linux side by a perceptual-hash REPORT (human
+    decides, nothing is auto-deleted). Cost note: near-dupes with different
+    sizes cost the migration nothing, different sizes never even collide.
+
+## 6. Failure modes and handling
+
+| Failure | Handling |
+| --- | --- |
+| Scan crash mid-hash | Resume file preserves done work; rerun continues |
+| Copy crash mid-file | `.part` file remains; rerun re-copies; state gains no entry |
+| Torn state/manifest line | Skipped with warning on reload |
+| One unreadable/locked file | Recorded in `errors-*.txt` / `pull-errors.jsonl`; scan or pull continues |
+| Source changed between index and pull | SHA mismatch caught inline; file skipped, logged |
+| Stage missing from Linux config | `WARN: stage '...' not in config`; treated as `none` |
+| Duplicate manifest lines / stale manifests | Idempotent by (disk, src) key; safe re-runs |
+| Disk physically failing | Stop on repeated read errors; image with `ddrescue` instead (RUNBOOK) |
+
+## 7. Test procedures
+
+Tests T3b to T6 run entirely on Linux with synthetic data and were executed
+against the current code. T1, T2, T3 run on the Windows PC. T7 is the
+real-world pilot.
+
+### T1 — Indexer compile and run (Windows, required first)
+
+```
+C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /out:diskindexer.exe diskindexer.cs
+```
+
+**Pass:** compiles with zero errors. If it does not, stop and fix before
+anything else; nothing else can be trusted until the indexer compiles.
+
+### T2 — Indexer ENUMERATE mode on a fixture folder (Windows)
+
+Automated: `powershell -ExecutionPolicy Bypass -File tests\t2-test.ps1`
+(builds its own fixture). Manual equivalent: run the indexer on a folder with
+duplicate `a.jpg` copies in different folders, `screenshot.png`, `film.mov`,
+`bild æøå.jpg`, a 0-byte `empty.jpg` and one unique-size `unique.jpg`.
+
+```
+diskindexer.exe C:\T2 C:\T2out mydisk
+```
+
+**Pass criteria:**
+- `manifest-mydisk-photos.jsonl` has a `_meta` first line (disk/drive/root/
+  stage), then 6 records, EVERY record with `fp` and `sha256` null:
+  enumeration is metadata-only, no file was opened.
+- `manifest-mydisk-clips.jsonl` lists `film.mov` only; no `[archives]`
+  manifest; `screenshot.png` absent; the `æøå` path intact (UTF-8).
+- No `resume-mydisk.tsv` (enumerate mode never hashes).
+- `errors-mydisk.txt` exists and is 0 bytes (BOM-free).
+
+### T3 — Indexer RESOLVE mode on two synthetic disks (Windows)
+
+Automated: `powershell -ExecutionPolicy Bypass -File tests\t3-test.ps1`
+(builds TWO fixture disks with a small duplicate trio, a >128 KB cross-disk
+duplicate pair, cross-disk empty files and unique-size files).
+
+```
+diskindexer.exe C:\T3a C:\T3out mydisk3a
+diskindexer.exe C:\T3b C:\T3out mydisk3b
+diskindexer.exe --resolve C:\T3out
+```
+
+**Pass criteria:**
+- Small trio: `fp = "sha256:..."` equal for all three, matching an
+  independent `Get-FileHash` (fully hashed for free).
+- Large cross-disk pair: identical `p64:` fingerprints on both disks, then
+  full `sha256` confirmed equal on both.
+- Cross-disk empty files: empty-input SHA constant, never read.
+- Unique-size files: `fp`/`sha256` stay null (never opened).
+- Resolve exit 0; with a manifest for a non-attached disk: exit 1, that disk
+  reported pending, its records untouched; a re-run reuses fingerprints.
+
+### T3b — Puller on synthetic manifests (Linux)
+
+Build a fake share and manifests (dup pair in photos, dup pair in clips, two
+unique archives, a `screenshot.png` in the source that the manifest correctly
+does not mention):
+
+```bash
+mkdir -p src/photos src/backup src/clips src/downloads src/archives
+head -c 100 /dev/zero | tr '\0' 'A' > src/photos/IMG_001.jpg
+cp src/photos/IMG_001.jpg src/backup/IMG_001.jpg
+head -c 500 /dev/zero | tr '\0' 'B' > src/photos/unique.jpg
+head -c 900 /dev/zero | tr '\0' 'S' > src/downloads/screenshot.png
+head -c 1000 /dev/zero | tr '\0' 'C' > src/clips/clip.mov
+cp src/clips/clip.mov src/clips/clip_copy.mov
+head -c 300 /dev/zero | tr '\0' 'Z' > src/archives/backup.zip
+head -c 350 /dev/zero | tr '\0' 'R' > src/archives/stuff.rar
+```
+
+Then write `manifest-<label>-{photos,clips,archives}.jsonl` with the real
+SHA-256 values (records exactly as in section 4; unique-size files get
+`"sha256": null`), and run:
+
+```bash
+python3 diskpuller.py pull --manifest 'manifest-*.jsonl' \
+  --src-root src --dest archive --state state/copied.jsonl
+```
+
+**Pass criteria (observed on current code):**
+- `Files to consider: 7. Winners: 5. Duplicate records: 2.`
+- `copied 5, skipped 0, failed 0, duplicates recorded 2`
+- Destination tree: one copy of each unique file under
+  `archive/<stage>/<year>/<year-month>/`; no PNG anywhere.
+- `duplicates.csv` has exactly 2 rows; the losers are the expected paths.
+
+### T4 — Pull resume (Linux)
+
+Re-run the T3 command verbatim.
+
+**Pass:** `copied 0, skipped (already present) 5`; `duplicates.csv` unchanged
+(no re-appended rows).
+
+### T5 — Finalize (Linux)
+
+```bash
+python3 diskpuller.py finalize --dest archive \
+  --state state/copied.jsonl --db index.db --cfg mediatypes.cfg
+```
+
+**Pass criteria (observed):**
+- With exiftool present: photos move into EXIF-date folders; clips without
+  ffprobe stay on mtime folders with a warning; archives untouched.
+- Final summary: `5 files (archives=2, clips=1, photos=2), 2 duplicate paths`.
+- `files` table: 5 rows with correct stages; `duplicates` table: 2 rows.
+
+### T6 — Config toggles (Linux)
+
+- Ship `mediatypes.cfg` as-is (archives commented out): `finalize` reports
+  only `photos`/`clips` stages; a record of stage `archives` would warn
+  `stage 'archives' not in config`.
+- Enable `[archives]`: same run reports `archives` and treats it as `none`.
+
+### T7 — Real-disk pilot
+
+One real disk, full procedure from RUNBOOK.
+
+**Acceptance:**
+- Indexer completes without growing `errors-*.txt` (or every error explained).
+- Pull ends with `failed 0`, or every entry in `pull-errors.jsonl` understood
+  (re-index and retry each; a source-changed file must hash-match on retry).
+- Spot check: 10 random files from `index.db` open and display correctly;
+  sizes match manifest; every duplicate in `duplicates.csv` verified identical
+  to its winner by content.
+
+## 8. Known limitations and future work
+
+- C# side not compile-tested yet (T1 outstanding; no .NET toolchain was
+  available in the authoring environment).
+- Near-duplicate detection (same photo, different bytes) is a separate
+  post-migration perceptual-hash report (decision 12); not part of the
+  migration-time contract.
+- Duplicate winners with equal path length are picked lexicographically
+  (arbitrary but recorded).
+- exiftool runs one batch per stage; on very large libraries a chunked
+  invocation would bound memory.
+- Possible later: full hash pass over destination copies (canonical registry),
+  perceptual dedup (`imagehash`) for near-duplicates, `ddrescue` integration.
+
+## 9. Repository layout
+
+```
+media-migration/
+├── DESIGN.md          ← this document
+├── RUNBOOK.md         ← operational procedure
+├── mediatypes.cfg     ← stage configuration (identical on both machines)
+├── indexer/
+│   └── diskindexer.cs
+└── puller/
+    └── diskpuller.py
+```
+
+Keep `mediatypes.cfg` at the repo root and treat it as the single source of
+truth: edit it in the repo, then deploy the same file to both machines.

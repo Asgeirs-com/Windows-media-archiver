@@ -1,22 +1,25 @@
-# windows-media-archive
+# windows-media-archiver
 
 Tools and design for migrating family photos and videos from old Windows hard
-disks onto a new external exFAT harddisk, via a Linux machine: content-hash
-deduplication, verified transfers, EXIF-date organization, and a SQLite index.
+disks onto a new external exFAT harddisk, via a Linux machine: global
+three-tier dedup, verified transfers, EXIF-date organization, and a SQLite index.
 
 | File | What it is |
 | --- | --- |
 | [DESIGN.md](DESIGN.md) | Architecture, data contracts, design rationale, test procedures (T1-T7) |
 | [RUNBOOK.md](RUNBOOK.md) | Step-by-step operation, Windows and Linux |
 | [mediatypes.cfg](mediatypes.cfg) | What gets indexed (stages + extensions). Edit here, deploy to both machines |
-| [indexer/diskindexer.cs](indexer/diskindexer.cs) | Windows indexer: compile with the in-box `csc.exe`, zero install |
+| [indexer/diskindexer.cs](indexer/diskindexer.cs) | Windows indexer: enumerate per disk + `--resolve` global dedup pass |
 | [puller/diskpuller.py](puller/diskpuller.py) | Linux puller + finalizer (Python 3.8+, standard library only) |
+| [tests/t2-test.ps1](tests/t2-test.ps1) | Automatic T2: enumerate-mode contract |
+| [tests/t3-test.ps1](tests/t3-test.ps1) | Automatic T3: resolve-mode contract (two disks + pending case) |
 
-**Pipeline:** index each disk on Windows (metadata-only enumeration, hashing
-only size-collision dedup candidates) -> pull unique files over read-only SMB
-with inline verification -> extract metadata locally on Linux -> EXIF-date
-folders + `index.db` + `duplicates.csv`.
+**Pipeline:** enumerate each disk on Windows (metadata only, no file reads)
+-> `--resolve` once with all disks attached (tier 1 size, tier 2 128 KB
+fingerprint, tier 3 full SHA-256 only for probable duplicates) -> pull unique
+files over read-only SMB with inline verification -> extract metadata on Linux
+-> EXIF-date folders + `index.db` + `duplicates.csv`.
 
-**Status:** Python side tested end-to-end on synthetic data (T3-T6 in
-DESIGN.md). C# side reviewed for C# 5 compatibility but not yet compile-tested:
-run test T1 on the target Windows PC before first real use.
+**Status:** Python side tested end-to-end on synthetic data. C# side
+compile-tested on the target machine (C# 5 / in-box csc.exe); after any change,
+re-run tests T2 and T3 in `tests/` before first real use.

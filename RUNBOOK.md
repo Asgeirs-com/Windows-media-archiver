@@ -1,3 +1,4 @@
+
 # Windows Disk Migration Runbook
 
 Move family photos and videos off old Windows hard disks onto a new external
@@ -50,28 +51,49 @@ ripped video).
    C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /out:diskindexer.exe diskindexer.cs
    ```
 
-3. Run once per disk, from the folder containing `mediatypes.cfg`:
+3. Run once per disk, from the folder containing `mediatypes.cfg`
+   (enumeration is metadata-only: no files are opened, takes about a minute
+   for ~85k files):
 
    ```
    diskindexer.exe D:\ C:\Manifests
    diskindexer.exe E:\ C:\Manifests
+   ... one command per disk
    ```
 
-What you get in `C:\Manifests` per disk:
+4. When **all disks are enumerated**, attach them all and run the global
+   resolve step **once** (this is where dedup happens, across every disk at
+   once):
+
+   ```
+   diskindexer.exe --resolve C:\Manifests
+   ```
+
+   Three tiers, cheapest evidence first (see DESIGN.md):
+   - files whose size is unique **anywhere in the inventory** are never opened
+   - global size-colliders get a 128 KB fingerprint (head 64 KB + tail 64 KB);
+     files <= 128 KB are fully hashed for free by the same read
+   - only files whose (size + fingerprint) still collides get a full SHA-256
+
+   It prints per-disk statistics, reuses results from previous runs, and
+   reports any disk that is not attached as **pending** (attach it, re-run).
+   Interrupted? Ctrl+C is a clean checkpoint; re-run the same command.
+
+What you get in `C:\Manifests`:
 
 | File | Meaning |
 | --- | --- |
-| `manifest-<label>-<stage>.jsonl` | one per stage (photos/clips/...): path, size, mtime, sha256 (if dedup candidate) |
-| `resume-<label>.tsv` | hashing progress, enables crash-safe resume |
-| `errors-<label>.txt` | any file or folder that could not be read |
+| `manifest-<label>-<stage>.jsonl` | one per stage (photos/clips/...): path, size, mtime, fp, sha256 (when confirmed) |
+| `resume-<label>.tsv` | resolve progress (fingerprints + hashes), enables crash-safe resume |
+| `errors-<label>.txt` | any file or folder that could not be read (enumerate) |
+| `resolve-errors.txt` | any file that could not be fingerprinted/hashed (resolve) |
 
 - `<label>` is drive letter + NTFS volume serial (e.g. `D-4A1B2C3D`), so two
-  disks that both used letter `D:` can never be mixed up.
-- Only files whose **size is shared with another file** get hashed (identical
-  content always has identical size, so no duplicate can be missed). This cuts
-  disk reads dramatically and is gentle on old drives.
-- If the scan is interrupted, just run the same command again: enumeration
-  redone in minutes, previously hashed files skipped.
+  disks that both used letter `D:` can never be mixed up. Each manifest's first
+  line is a `_meta` header carrying the same identity.
+- Only pull **after** resolve reports nothing pending and nothing unconfirmed:
+  the puller refuses probable-but-unconfirmed duplicates by default
+  (`--allow-unconfirmed` overrides, marked `fp-only` in the report).
 - Everything not listed in `mediatypes.cfg` is ignored completely, as are
   `$RECYCLE.BIN`, junctions and system folders.
 - Without `mediatypes.cfg` present, the indexer uses built-in defaults that
