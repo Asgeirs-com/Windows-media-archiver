@@ -171,8 +171,10 @@ python3 puller/bench-pull.py --src-root /mnt/shares --dest /mnt/archive \
 source is read-only. Note: resolve's stage-A rate is seek-bound and NOT a
 copy estimate - only this measurement is.)
 
-Then the pull, one command for every mounted disk at once (--threads 4 gave
-~3x throughput on the test rig; measure yours with bench-pull.py --threads):
+Then the pull, one command for every mounted disk at once. Thread count is
+rig-dependent: this project's rig measured 100 files/min at --threads 4 and
+150 files/min at --threads 8 (near-linear to 4, +50% from 4 to 8). Measure
+yours with bench-pull.py before the big pull:
 
 ```bash
 mkdir -p /mnt/archive            # external exFAT disk, auto-mounted or mount it
