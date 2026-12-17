@@ -12,13 +12,14 @@ three-tier dedup, verified transfers, EXIF-date organization, and a SQLite index
 | [indexer/diskindexer.cs](indexer/diskindexer.cs) | Windows indexer: enumerate per disk + `--resolve` global dedup pass (build 1.5) |
 | [puller/diskpuller.py](puller/diskpuller.py) | Linux puller + finalizer (Python 3.8+, standard library only) |
 | [puller/mount-shares.sh](puller/mount-shares.sh) | Mount every Windows share in one command (POSIX sh) |
+| [puller/bench-pull.py](puller/bench-pull.py) | Measure real pull throughput and estimate transfer time |
 | [tests/t2-test.ps1](tests/t2-test.ps1) | T2: enumerate-mode contract, Windows (asserts build version) |
 | [tests/t3-test.ps1](tests/t3-test.ps1) | T3: resolve-mode contract, Windows (two disks + pending case) |
 | [tests/t4-puller-test.py](tests/t4-puller-test.py) | T4: full puller suite, Linux (pull/resume/strict-gate/finalize, 24 checks) |
 
 **Pipeline:** enumerate each disk on Windows -> `--resolve` once with all disks
-attached -> mount all shares with mount-shares.sh -> pull unique files over
-read-only SMB with inline verification -> finalize on Linux into EXIF-date
+attached -> mount all shares -> (optionally benchmark) -> pull unique files
+over read-only SMB with inline verification -> finalize on Linux into EXIF-date
 folders + `index.db` + `duplicates.csv` + `provenance.csv`.
 
 **Current build: diskindexer 1.5 (2026-12-17).**

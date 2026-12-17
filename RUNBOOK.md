@@ -159,6 +159,18 @@ sudo mount -t cifs //192.168.x.y/OldDiskD /mnt/shares/disk1 \
   -o credentials=/etc/smb.cred,vers=3.0,uid=$USER,gid=$USER,ro
 ```
 
+Optional, before the first pull: measure the real copy throughput with the
+same workload (SMB read + archive write + hashing) and get a time estimate:
+
+```bash
+python3 puller/bench-pull.py --src-root /mnt/shares --dest /mnt/archive \
+    --sample-gb 2 --total-gb 500
+```
+
+(Writes a `bench-tmp/` folder on the archive, deletes it afterwards; the
+source is read-only. Note: resolve's stage-A rate is seek-bound and NOT a
+copy estimate - only this measurement is.)
+
 Then the pull, one command for every mounted disk at once:
 
 ```bash
