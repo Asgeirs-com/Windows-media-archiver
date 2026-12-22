@@ -224,9 +224,18 @@ def main():
         return (r, h, None)
 
     hash_errs = 0
+    cache_f = open(cache_path, "a", encoding="utf-8")   # incremental: Ctrl+C-safe
+    pending_cache = [0]
+    def cache_add(r, h):
+        cache_f.write("%s\t%d\t%s\t%s\n" % (r["path"], r["size"], r["mtime"], h))
+        pending_cache[0] += 1
+        if pending_cache[0] % 200 == 0:
+            cache_f.flush()
     with ThreadPoolExecutor(max_workers=max(1, args.threads)) as ex:
         for r, h, e in ex.map(hash_one, todo):
             results.append((r, h, e))
+            if h is not None:
+                cache_add(r, h)
             if h is None:
                 r["err"] = "hash: " + e
                 hash_errs += 1
@@ -234,14 +243,11 @@ def main():
             r["sha256"] = h
             r["fp"] = "sha256:" + h
 
-    # persist the freshly computed hashes: a Ctrl+C or rescope costs nothing
-    # on the next run (entries match by path + size + mtime)
-    if results:
-        with open(cache_path, "a", encoding="utf-8") as cf:
-            for r, h, e in results:
-                if h is not None:
-                    cf.write("%s\t%d\t%s\t%s\n" % (r["path"], r["size"], r["mtime"], h))
-        err("hash cache updated: %s" % cache_path)
+    # the cache was flushed incrementally during hashing (every 200 entries):
+    # a Ctrl+C mid-hash loses at most the entries still in the buffer
+    cache_f.flush()
+    cache_f.close()
+    err("hash cache updated: %s" % cache_path)
 
     # ---- 4. split: archive duplicates vs. manifest records -------------------
     arch_dups = []
