@@ -46,7 +46,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
-VERSION = "1.0"
+VERSION = "1.1"
 
 
 def err(msg):
@@ -117,31 +117,44 @@ def main():
             ext_stage.setdefault(e, name)          # first stage wins
 
     # ---- 1. enumerate -------------------------------------------------------
+    # Full Windows SYSTEM disks arrive here too: junctions ("Users\All Users"
+    # -> C:\ProgramData) are dangling symlinks on Linux, and system folders
+    # hold no family media. So: check the extension BEFORE touching the
+    # filesystem (a non-media file costs nothing), prune system directories,
+    # and skip links cleanly via lstat.
+    SYSTEM_DIRS = {"windows", "program files", "program files (x86)",
+                   "programdata", "$recycle.bin", "system volume information",
+                   "appdata", "msocache", "perflogs", "config.msi"}
     err("localindex %s: enumerating %s ..." % (VERSION, root))
     recs = []          # manifest records
     abs_of = {}        # id(rec) -> absolute path
     stat_errs = 0
+    skipped_links = 0
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames.sort()
+        dirnames[:] = [d for d in sorted(dirnames) if d.lower() not in SYSTEM_DIRS]
         for fn in sorted(filenames):
+            ext = os.path.splitext(fn)[1][1:].lower()
+            stage = ext_stage.get(ext)
+            if stage is None:
+                continue                             # not media, per config: no stat
             p = os.path.join(dirpath, fn)
             rel = os.path.relpath(p, root).replace(os.sep, "\\")
             try:
-                st = os.stat(p)
+                st = os.lstat(p)
             except OSError as e:
                 stat_errs += 1
                 err("  stat failed: %s (%s)" % (rel, e))
                 continue
-            ext = os.path.splitext(fn)[1][1:].lower()
-            stage = ext_stage.get(ext)
-            if stage is None:
-                continue                             # not media, per config
+            if os.path.islink(p):                    # junction/reparse point
+                skipped_links += 1
+                continue
             r = {"stage": stage, "path": rel, "ext": ext,
                  "size": st.st_size, "mtime": fmt_mtime(st.st_mtime),
                  "fp": None, "sha256": None, "err": None}
             recs.append(r)
             abs_of[id(r)] = p
-    err("  %d media files (%d stat errors)" % (len(recs), stat_errs))
+    err("  %d media files (%d stat errors, %d links skipped)" %
+        (len(recs), stat_errs, skipped_links))
     if not recs:
         err("no media files found; nothing to do")
         sys.exit(0)

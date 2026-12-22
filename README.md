@@ -18,11 +18,11 @@ three-tier dedup, verified transfers, EXIF-date organization, and a SQLite index
 | [tests/t2-test.ps1](tests/t2-test.ps1) | T2: enumerate-mode contract, Windows (asserts build version) |
 | [tests/t3-test.ps1](tests/t3-test.ps1) | T3: resolve-mode contract, Windows (two disks + pending case) |
 | [tests/t4-puller-test.py](tests/t4-puller-test.py) | T4: puller suite incl. threads, prefer-disk, legacy hashes, Linux (39 checks) |
-| [tests/t8-localindex-test.py](tests/t8-localindex-test.py) | T8: local disk merge, localindex + puller end-to-end, Linux (15 checks) |
+| [tests/t8-localindex-test.py](tests/t8-localindex-test.py) | T8: local disk merge, localindex + puller end-to-end, Linux (18 checks) |
 
 **Pipeline:** enumerate each disk on Windows (or `localindex.py` for a disk
 mounted on Linux) -> resolve/dedup globally -> mount all shares -> pull unique
 files with inline verification -> finalize on Linux into EXIF-date folders +
 `index.db` + `duplicates.csv` + `provenance.csv`.
 
-**Current build: diskindexer 1.6, localindex 1.0 (2026-12-17).**
+**Current build: diskindexer 1.6, localindex 1.1 (2026-12-17).**

@@ -361,7 +361,7 @@ size-colliders carry full sha256; content already in the archive is dropped
 from the manifest and appended to duplicates.csv mapped to its archived
 winner. Phase 2: the puller share-matches the local dir, dedups within the
 disk, never re-copies the archived file, and state/duplicates.csv stay
-consistent. 15 checks; must pass before merging a real partition.
+consistent. 18 checks; must pass before merging a real partition.
 
 ### T7 — Real-disk pilot
 

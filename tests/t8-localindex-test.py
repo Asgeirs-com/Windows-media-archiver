@@ -10,7 +10,7 @@ into an existing archive works end to end:
            dir), dedups within the disk, and never re-copies archived content
 
 Usage: python3 tests/t8-localindex-test.py   (from the repo root)
-Expected result: T8 PASSED: 14 checks.
+Expected result: T8 PASSED: 18 checks.
 """
 import csv
 import hashlib
@@ -71,6 +71,13 @@ def main():
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "wb") as f:
             f.write(data)
+    # a full system disk's traps: dangling junction ("Users\All Users" style)
+    # and a media-named file inside a system directory
+    os.symlink("nonexistent-target", os.path.join(ntfs, "pics", "dangling.jpg"))
+    wp = os.path.join(ntfs, "Windows", "System32")
+    os.makedirs(wp, exist_ok=True)
+    with open(os.path.join(wp, "wallpaper.jpg"), "wb") as f:
+        f.write(c3)
     arch = os.path.join(ROOT, "archive")
     os.makedirs(arch)
     state = os.path.join(ROOT, "state.jsonl")
@@ -100,6 +107,11 @@ def main():
           "archive-size collider fully hashed")
     check(byp["pics\\dup1.jpg"]["fp"] == byp["pics\\sub\\dup2.jpg"]["fp"] == "sha256:" + h2,
           "NTFS-internal duplicates share a fingerprint")
+    check(not any(r["path"].startswith("Windows") for r in recs),
+          "system directories pruned")
+    check(not any("dangling" in r["path"] for r in recs),
+          "dangling junction/symlink skipped (no stat error)")
+    check("links skipped" in r.stderr, "summary reports skipped links")
     dups = list(csv.reader(open(os.path.join(arch, "duplicates.csv"), encoding="utf-8")))
     check(len(dups) == 2 and dups[0][0] == "winner_disk", "duplicates.csv: header + archive-dup row")
     check(dups[1][1] == "old\\a.jpg" and dups[1][3] == "pics\\a_copy.jpg" and dups[1][6] == "yes",
