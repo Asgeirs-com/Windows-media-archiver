@@ -281,7 +281,42 @@ SELECT * FROM files WHERE stage='photos' AND taken LIKE '2009%';
 SELECT dup_src FROM duplicates WHERE sha256 = (SELECT sha256 FROM files WHERE dst LIKE '%IMG_4821%');
 ```
 
-## 7. Troubleshooting
+## 7. Merging a locally mounted disk (e.g. an old NTFS partition)
+
+An old disk plugged straight into the Linux box needs no Windows machine and
+no porting: `puller/localindex.py` enumerates it into the same manifest
+format the puller already understands, and the normal pull command does the
+rest. Ordering matters: run this AFTER the pulls that fill the state file
+(photos, clips), so NTFS files whose content is already archived are
+recognized and never pulled again.
+
+```bash
+# 1. find and mount the partition read-only (we only ever read source disks)
+lsblk -o NAME,FSTYPE,UUID,LABEL
+sudo mkdir -p /mnt/ntfs
+sudo mount -o ro /dev/sdXn /mnt/ntfs
+
+# 2. pick the label: one letter + 8 hex of the NTFS UUID, unique in the project
+#    (e.g. UUID A6DF-1B2C -> label M-A6DF1B2C)
+
+# 3. enumerate + fingerprint; archive duplicates go to the main report
+python3 puller/localindex.py --root /mnt/ntfs --label M-A6DF1B2C \
+    --out /srv/manifests-ntfs --state /srv/state/copied.jsonl \
+    --cfg mediatypes.cfg --duplicates /mnt/archive/duplicates.csv --threads 2
+
+# 4. review the summary (files, hashed colliders, GB already archived), then pull;
+#    --src-root is the PARENT of the mount - share matching probes it
+python3 puller/diskpuller.py pull \
+    --manifest '/srv/manifests-ntfs/manifest-*.jsonl' \
+    --src-root /mnt --dest /mnt/archive --state /srv/state/copied.jsonl \
+    --threads 8 --allow-unconfirmed
+```
+
+Every colliding file gets a full sha256, so its copy is verified
+byte-for-byte; unique-size files cannot be duplicates of anything and are
+archived directly. Covered by T8 (`tests/t8-localindex-test.py`).
+
+## 8. Troubleshooting
 
 - **"SHA-256 mismatch"** in `pull-errors.jsonl`: the source changed between
   index and pull (or a flaky disk). Re-run the indexer for that disk, then pull

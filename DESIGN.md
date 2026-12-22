@@ -50,6 +50,7 @@ the network, so duplicate content is never transferred.
 | File | Runs on | Role |
 | --- | --- | --- |
 | `indexer/diskindexer.cs` | Windows | Enumerate configured stages, hash dedup candidates, write JSONL manifests. Zero install: compiles with the .NET Framework `csc.exe` already on the machine (C# 5 compatible). |
+| `puller/localindex.py` | Linux | Enumerates a locally mounted disk (old NTFS partition) into standard manifests, dedup-aware of the archive via the pull state; full-sha colliders, archive duplicates reported not re-copied. |
 | `puller/diskpuller.py` | Linux | `pull`: verified, resumable, dedup-aware copy from SMB. `finalize`: metadata pass, EXIF-date reorganize, SQLite build. Python 3.8+, standard library only. |
 | `mediatypes.cfg` | both | Stage definitions (extensions + handler). Must stay identical on both machines. |
 | `RUNBOOK.md` | both | Operational procedure, start to finish. |
@@ -350,6 +351,17 @@ python3 diskpuller.py finalize --dest archive \
   only `photos`/`clips` stages; a record of stage `archives` would warn
   `stage 'archives' not in config`.
 - Enable `[archives]`: same run reports `archives` and treats it as `none`.
+
+### T8 — Local disk merge (Linux)
+
+`tests/t8-localindex-test.py`: merging a locally mounted disk into an existing
+archive, end to end. Phase 1: localindex produces per-stage manifests with
+backslash paths; unique-size files stay fingerprint-less (orphans);
+size-colliders carry full sha256; content already in the archive is dropped
+from the manifest and appended to duplicates.csv mapped to its archived
+winner. Phase 2: the puller share-matches the local dir, dedups within the
+disk, never re-copies the archived file, and state/duplicates.csv stay
+consistent. 15 checks; must pass before merging a real partition.
 
 ### T7 — Real-disk pilot
 
