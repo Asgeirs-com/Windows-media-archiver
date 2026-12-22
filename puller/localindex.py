@@ -46,7 +46,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
-VERSION = "1.1"
+VERSION = "1.2"
 
 
 def err(msg):
@@ -101,6 +101,8 @@ def main():
     ap.add_argument("--duplicates", default=None,
                     help="append archive-duplicate rows to this CSV (e.g. /mnt/archive/duplicates.csv)")
     ap.add_argument("--threads", type=int, default=2)
+    ap.add_argument("--cache", default=None,
+                    help="hash cache (path<TAB>size<TAB>mtime<TAB>sha); default <out>/localindex-<label>.cache")
     args = ap.parse_args()
 
     root = os.path.abspath(args.root)
@@ -178,11 +180,30 @@ def main():
                     arch_sizes.add(r["size"])
     err("archive state: %d unique content hashes, %d distinct sizes" % (len(arch_shas), len(arch_sizes)))
 
-    # ---- 3. hash the size-colliders -----------------------------------------
+    # ---- 3. hash the size-colliders (resumable via the cache) ----------------
     cnt = Counter(r["size"] for r in recs)
     todo = [r for r in recs if cnt[r["size"]] > 1 or r["size"] in arch_sizes]
-    err("hashing %d size-colliders (%.1f GB) with %d threads ..." %
-        (len(todo), sum(r["size"] for r in todo) / 1e9, max(1, args.threads)))
+    cache_path = args.cache or os.path.join(args.out, "localindex-%s.cache" % args.label)
+    cache = {}
+    if os.path.exists(cache_path):
+        with open(cache_path, encoding="utf-8") as f:
+            for line in f:
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) == 4:
+                    cache[parts[0]] = (parts[1], parts[2], parts[3])
+    fresh = []
+    reused = 0
+    for r in todo:
+        c = cache.get(r["path"])
+        if c and c[0] == str(r["size"]) and c[1] == r["mtime"]:
+            r["sha256"] = c[2]
+            r["fp"] = "sha256:" + c[2]
+            reused += 1
+        else:
+            fresh.append(r)
+    err("hashing %d size-colliders: %d reused from cache, %d to read (%.1f GB), %d threads ..." %
+        (len(todo), reused, len(fresh), sum(r["size"] for r in fresh) / 1e9, max(1, args.threads)))
+    todo = fresh
     results = []
     done = [0]
     t0 = time.time()
@@ -205,12 +226,22 @@ def main():
     hash_errs = 0
     with ThreadPoolExecutor(max_workers=max(1, args.threads)) as ex:
         for r, h, e in ex.map(hash_one, todo):
+            results.append((r, h, e))
             if h is None:
                 r["err"] = "hash: " + e
                 hash_errs += 1
                 continue
             r["sha256"] = h
             r["fp"] = "sha256:" + h
+
+    # persist the freshly computed hashes: a Ctrl+C or rescope costs nothing
+    # on the next run (entries match by path + size + mtime)
+    if results:
+        with open(cache_path, "a", encoding="utf-8") as cf:
+            for r, h, e in results:
+                if h is not None:
+                    cf.write("%s\t%d\t%s\t%s\n" % (r["path"], r["size"], r["mtime"], h))
+        err("hash cache updated: %s" % cache_path)
 
     # ---- 4. split: archive duplicates vs. manifest records -------------------
     arch_dups = []

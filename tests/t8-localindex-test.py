@@ -10,7 +10,7 @@ into an existing archive works end to end:
            dir), dedups within the disk, and never re-copies archived content
 
 Usage: python3 tests/t8-localindex-test.py   (from the repo root)
-Expected result: T8 PASSED: 20 checks.
+Expected result: T8 PASSED: 22 checks.
 """
 import csv
 import hashlib
@@ -124,6 +124,10 @@ def main():
     check(r.returncode == 0, "localindex rerun exit 0")
     dups2 = list(csv.reader(open(os.path.join(arch, "duplicates.csv"), encoding="utf-8")))
     check(len(dups2) == 2, "rerun appends no duplicate rows (idempotent)")
+    check(os.path.exists(os.path.join(out, "localindex-N-TEST0001.cache")),
+          "hash cache written")
+    check("4 reused from cache" in r.stderr,
+          "rerun reuses all cached hashes (no re-read)")
 
     print("Phase 2: pull the NTFS manifests")
     r = run([sys.executable, PULLER, "pull",
