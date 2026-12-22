@@ -296,6 +296,12 @@ lsblk -o NAME,FSTYPE,UUID,LABEL
 sudo mkdir -p /mnt/ntfs
 sudo mount -o ro /dev/sdXn /mnt/ntfs
 
+# 1b. already mounted (e.g. auto-mounted under /media)? Skip the mount: ANY
+#     existing mount point works as --root. For the read-only guarantee on an
+#     old disk, remount it in place:  sudo mount -o remount,ro /media/<mount>
+#     For the pull, --src-root is the PARENT of the mount (/media/$USER for
+#     desktop auto-mounts) - share matching probes its immediate subdirs.
+
 # 2. pick the label: one letter + 8 hex of the NTFS UUID, unique in the project
 #    (e.g. UUID A6DF-1B2C -> label M-A6DF1B2C)
 
