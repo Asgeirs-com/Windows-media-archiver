@@ -247,14 +247,23 @@ def main():
     # ---- 6. duplicates report (same 8-column format the puller writes) ------
     if arch_dups:
         dup_csv = args.duplicates or os.path.join(args.out, "archive-duplicates.csv")
+        reported = set()
+        if os.path.exists(dup_csv):
+            with open(dup_csv, newline="", encoding="utf-8") as cf:
+                for row in csv.reader(cf):
+                    if len(row) >= 4:
+                        reported.add((row[2], row[3]))    # (dup_disk, dup_src)
+        fresh = [row for row in arch_dups if (row[2], row[3]) not in reported]
         write_header = not os.path.exists(dup_csv) or os.path.getsize(dup_csv) == 0
-        with open(dup_csv, "a", newline="", encoding="utf-8") as cf:
-            w = csv.writer(cf)
-            if write_header:
-                w.writerow(["winner_disk", "winner_src", "dup_disk", "dup_src",
-                            "size", "sha256", "confirmed", "same_name"])
-            w.writerows(arch_dups)
-        err("appended %d archive-duplicate rows to %s" % (len(arch_dups), dup_csv))
+        if fresh:
+            with open(dup_csv, "a", newline="", encoding="utf-8") as cf:
+                w = csv.writer(cf)
+                if write_header:
+                    w.writerow(["winner_disk", "winner_src", "dup_disk", "dup_src",
+                                "size", "sha256", "confirmed", "same_name"])
+                w.writerows(fresh)
+        err("appended %d archive-duplicate rows to %s (%d already reported, rerun-safe)" %
+            (len(fresh), dup_csv, len(arch_dups) - len(fresh)))
 
     err("localindex done: %d kept, %d archive duplicates, %d hash errors, %d stat errors" %
         (len(kept), len(arch_dups), hash_errs, stat_errs))

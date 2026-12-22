@@ -10,7 +10,7 @@ into an existing archive works end to end:
            dir), dedups within the disk, and never re-copies archived content
 
 Usage: python3 tests/t8-localindex-test.py   (from the repo root)
-Expected result: T8 PASSED: 18 checks.
+Expected result: T8 PASSED: 20 checks.
 """
 import csv
 import hashlib
@@ -116,6 +116,14 @@ def main():
     check(len(dups) == 2 and dups[0][0] == "winner_disk", "duplicates.csv: header + archive-dup row")
     check(dups[1][1] == "old\\a.jpg" and dups[1][3] == "pics\\a_copy.jpg" and dups[1][6] == "yes",
           "archive-dup row maps NTFS file to its archived winner")
+
+    print("Phase 1b: rerun localindex (must be idempotent)")
+    r = run([sys.executable, LOCALINDEX, "--root", ntfs, "--label", "N-TEST0001",
+             "--out", out, "--state", state, "--cfg", cfg,
+             "--duplicates", os.path.join(arch, "duplicates.csv"), "--threads", "2"])
+    check(r.returncode == 0, "localindex rerun exit 0")
+    dups2 = list(csv.reader(open(os.path.join(arch, "duplicates.csv"), encoding="utf-8")))
+    check(len(dups2) == 2, "rerun appends no duplicate rows (idempotent)")
 
     print("Phase 2: pull the NTFS manifests")
     r = run([sys.executable, PULLER, "pull",
