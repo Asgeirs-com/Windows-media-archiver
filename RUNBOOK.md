@@ -351,3 +351,46 @@ archived directly. Covered by T8 (`tests/t8-localindex-test.py`).
   cumulative progress. For long pulls, run detached (`tmux` or `nohup`).
 - **"Permission denied" writing to /srv/**: see the ownership note in
   section 4 - chown once and run as user, or run everything with sudo.
+
+## 9. Cloud backup and overflow (Jottacloud via rclone)
+
+The archive is the source of truth; the cloud is its off-site second copy.
+One-way only (`rclone copy`, never bisync: nothing ever flows back).
+
+Setup (once):
+
+```bash
+sudo apt install rclone
+rclone config        # new remote -> name: jotta -> type: jottacloud
+                     # follow the device-auth flow; rclone replaces Jotta's own CLI
+rclone lsd jotta:
+```
+
+Prepare deduplicated uploads - skips content already in the cloud from ANY
+backup era (global MD5 match, not path match) and duplicates across sources
+(earlier sources win: archive first, raw disks into their own `inbox/`):
+
+```bash
+python3 puller/cloudsync.py \
+    --remote jotta:MediaArchive \
+    --source /mnt/archive \
+    --source "/run/media/$USER/<ntfs-mount>/Documents and Settings:inbox/M-<label>" \
+    --out /srv/state/cloud --cfg mediatypes.cfg --threads 4
+```
+
+Then run the printed `rclone copy ... --files-from ...` commands, under tmux
+(1.4 TB over a home uplink takes days; `--bwlimit 8M` throttles it while you
+use the connection). Interrupted uploads resume by re-running the command.
+
+- `--checksum` + Jottacloud's MD5: every upload is verified end to end.
+- `already-in-cloud.csv` and `local-duplicates.csv` in `--out` are the audit
+  trail of everything skipped, and where the cloud copy already had it.
+- MD5s are cached (`md5.cache`): re-running cloudsync after new pulls costs
+  almost nothing.
+- A full archive disk does not block this: photos go up first (the priority),
+  and overflow sources upload into `inbox/` subfolders. But treat the cloud
+  as a backup, not the archive: plan a bigger local disk to finish the
+  clips and NTFS pulls, then finalize.
+- If you finalize later (EXIF-date reorganization), already-uploaded cloud
+  copies keep their uploaded layout; cloudsync skips re-uploading them
+  (content dedup), so the cloud stays a content backup, not a layout mirror.

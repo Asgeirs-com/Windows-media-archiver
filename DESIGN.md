@@ -51,6 +51,7 @@ the network, so duplicate content is never transferred.
 | --- | --- | --- |
 | `indexer/diskindexer.cs` | Windows | Enumerate configured stages, hash dedup candidates, write JSONL manifests. Zero install: compiles with the .NET Framework `csc.exe` already on the machine (C# 5 compatible). |
 | `puller/localindex.py` | Linux | Enumerates a locally mounted disk (old NTFS partition) into standard manifests, dedup-aware of the archive via the pull state; full-sha colliders, archive duplicates reported not re-copied. |
+| `puller/cloudsync.py` | Linux | Prepares deduplicated rclone uploads to Jottacloud: global remote-MD5 skip (any era, any path), cross-source dedup, cached MD5s; rclone does the verified transfers. |
 | `puller/diskpuller.py` | Linux | `pull`: verified, resumable, dedup-aware copy from SMB. `finalize`: metadata pass, EXIF-date reorganize, SQLite build. Python 3.8+, standard library only. |
 | `mediatypes.cfg` | both | Stage definitions (extensions + handler). Must stay identical on both machines. |
 | `RUNBOOK.md` | both | Operational procedure, start to finish. |
@@ -374,6 +375,15 @@ One real disk, full procedure from RUNBOOK.
 - Spot check: 10 random files from `index.db` open and display correctly;
   sizes match manifest; every duplicate in `duplicates.csv` verified identical
   to its winner by content.
+
+### T9 — Cloud upload preparation (Linux)
+
+`tests/t9-cloudsync-test.py`: cloudsync with a stub rclone. The remote MD5
+listing is parsed; content already in the cloud (matched by MD5, not path) is
+skipped and mapped to its remote path; duplicates within and across sources
+are skipped (earlier source wins); upload lists are exact per source with
+remote subpaths; printed rclone commands carry --files-from and --checksum;
+the MD5 cache makes reruns free. 13 checks; must pass before a real upload.
 
 ## 8. Known limitations and future work
 

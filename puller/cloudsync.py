@@ -1,0 +1,283 @@
+
+#!/usr/bin/env python3
+"""cloudsync.py - prepare deduplicated, verified uploads to Jottacloud (or any
+rclone remote) from the curated archive and/or raw source disks.
+
+rclone does the transfers (native jottacloud backend, MD5-verified uploads);
+this tool does what rclone cannot: GLOBAL content dedup, so nothing already
+in the cloud (from any earlier backup era, under any path) and nothing
+duplicated across local sources is ever transferred twice.
+
+Flow:
+  1. rclone lsf <remote> --recursive --hash MD5  ->  the remote MD5 set
+  2. walk each --source (media-filtered via mediatypes.cfg), MD5 every file
+     (cached by path+size+mtime: reruns and Ctrl+C cost almost nothing)
+  3. dedup, cheapest-skip-first: content already in the cloud is skipped;
+     across sources the EARLIER source wins (archive before raw disks);
+     within a source the first path wins
+  4. write one rclone --files-from upload list per source, audit CSVs for
+     everything skipped, and print the exact rclone copy commands
+
+Uploads are ONE-WAY (local -> cloud). The cloud is never a source for the
+archive; it is the off-site second copy.
+
+Usage:
+  python3 cloudsync.py --remote jotta:MediaArchive \\
+      --source /mnt/archive \\
+      --source "/run/media/.../Documents and Settings:inbox/M-2A70AD0D" \\
+      --out /srv/state/cloud --cfg mediatypes.cfg --threads 4
+
+A --source is PATH[:REMOTE_SUBPATH]; the subpath places that source in its
+own remote folder (default: the remote root). Then run the printed rclone
+commands verbatim.
+"""
+import argparse
+import csv
+import hashlib
+import os
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+VERSION = "1.0"
+
+
+def err(msg):
+    sys.stderr.write(msg + "\n")
+    sys.stderr.flush()
+
+
+def load_cfg(path):
+    """mediatypes.cfg -> {ext: stage}. Same parsing as localindex/diskpuller."""
+    stages = []
+    if path and os.path.exists(path):
+        cur = None
+        for raw in open(path, encoding="utf-8"):
+            line = raw.strip()
+            if not line or line[0] in ";#":
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                cur = line[1:-1].strip().lower()
+                stages.append((cur, []))
+            elif "=" in line and cur is not None:
+                k, v = line.split("=", 1)
+                if k.strip().lower() == "extensions":
+                    stages[-1][1].extend(e.lower() for e in v.split())
+        if stages:
+            err("config: stages %s" % ", ".join(s for s, _ in stages))
+            ext_stage = {}
+            for name, exts in stages:
+                for e in exts:
+                    ext_stage.setdefault(e, name)
+            return ext_stage
+    err("WARN: config '%s' not found or empty; assuming default stages (photos/clips)." % path)
+    ext_stage = {}
+    for name, exts in [("photos", "jpg jpeg jpe heic heif cr2 crw nef nrw arw dng orf rw2 raf sr2 srf pef 3fr x3f mrw erf dcr kdc r3d fff iiq tif tiff".split()),
+                       ("clips", "mov avi mp4 m4v mpg mpeg mts m2ts 3gp wmv dv mod tod".split())]:
+        for e in exts:
+            ext_stage.setdefault(e, name)
+    return ext_stage
+
+
+def md5_file(path):
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def is_md5(s):
+    return len(s) == 32 and all(c in "0123456789abcdef" for c in s)
+
+
+def fmt_mtime(t):
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="prepare deduplicated rclone uploads")
+    ap.add_argument("--remote", required=True, help="rclone remote:path, e.g. jotta:MediaArchive")
+    ap.add_argument("--source", action="append", required=True,
+                    help="local dir, PATH[:REMOTE_SUBPATH]; repeatable; earlier sources win")
+    ap.add_argument("--out", required=True, help="directory for lists, reports and the md5 cache")
+    ap.add_argument("--cfg", default="mediatypes.cfg")
+    ap.add_argument("--rclone", default="rclone", help="rclone binary (a stub for testing)")
+    ap.add_argument("--threads", type=int, default=4)
+    args = ap.parse_args()
+
+    if not os.path.exists(args.out):
+        os.makedirs(args.out, exist_ok=True)
+    ext_stage = load_cfg(args.cfg)
+
+    # ---- 1. the remote MD5 set (one listing walk) --------------------------
+    err("cloudsync %s: listing %s ..." % (VERSION, args.remote))
+    try:
+        proc = subprocess.run(
+            [args.rclone, "lsf", args.remote, "--recursive", "--files-only",
+             "--hash", "MD5", "--format", "ph", "--separator", ";"],
+            capture_output=True, text=True)
+    except FileNotFoundError:
+        err("ERROR: rclone not found - install it (sudo apt install rclone) or pass --rclone.")
+        sys.exit(2)
+    if proc.returncode != 0:
+        err("ERROR: rclone lsf failed: %s" % proc.stderr.strip())
+        sys.exit(2)
+    remote_md5 = {}      # md5 -> remote path (first seen)
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = [p for p in line.split(";") if p != ""]
+        if not parts:
+            continue
+        if len(parts) >= 2 and is_md5(parts[0]):
+            h, p = parts[0], parts[-1]
+        elif len(parts) >= 2 and is_md5(parts[-1]):
+            p, h = parts[0], parts[-1]
+        else:
+            p, h = parts[0], ""
+        if h and h not in remote_md5:
+            remote_md5[h] = p
+    err("remote: %d files with MD5" % len(remote_md5))
+
+    # ---- 2. enumerate + MD5 the sources (cached, incremental) --------------
+    cache_path = os.path.join(args.out, "md5.cache")
+    cache = {}
+    if os.path.exists(cache_path):
+        with open(cache_path, encoding="utf-8") as f:
+            for line in f:
+                q = line.rstrip("\n").split("\t")
+                if len(q) == 4:
+                    cache[q[0]] = (q[1], q[2], q[3])
+    sources = []
+    for spec in args.source:
+        if ":" in spec:
+            root, sub = spec.rsplit(":", 1)
+        else:
+            root, sub = spec, ""
+        root = os.path.abspath(root)
+        if not os.path.isdir(root):
+            err("ERROR: source %s is not a directory" % root)
+            sys.exit(2)
+        sources.append({"root": root, "sub": sub.strip("/"), "files": []})
+
+    todo = []
+    abs_of = {}
+    for src in sources:
+        n = 0
+        for dirpath, dirnames, filenames in os.walk(src["root"]):
+            dirnames.sort()
+            for fn in sorted(filenames):
+                ext = os.path.splitext(fn)[1][1:].lower()
+                if ext not in ext_stage:
+                    continue
+                p = os.path.join(dirpath, fn)
+                try:
+                    st = os.lstat(p)
+                except OSError as e:
+                    err("  stat failed: %s (%s)" % (p, e))
+                    continue
+                if os.path.islink(p):
+                    continue
+                rel = os.path.relpath(p, src["root"]).replace(os.sep, "/")
+                r = {"src": src, "abs": p, "rel": rel,
+                     "size": st.st_size, "mtime": fmt_mtime(st.st_mtime), "md5": None}
+                src["files"].append(r)
+                n += 1
+                c = cache.get(p)
+                if c and c[0] == str(r["size"]) and c[1] == r["mtime"]:
+                    r["md5"] = c[2]
+                else:
+                    todo.append(r)
+                    abs_of[id(r)] = p
+        err("source %s: %d media files" % (src["root"], n))
+
+    reused = sum(1 for s in sources for f in s["files"] if f["md5"])
+    err("MD5: %d reused from cache, %d to compute with %d threads ..." %
+        (reused, len(todo), max(1, args.threads)))
+    cache_f = open(cache_path, "a", encoding="utf-8")   # incremental: Ctrl+C-safe
+    pend = [0]
+    lock = threading.Lock()
+    done = [0]
+    t0 = time.time()
+
+    def hash_one(r):
+        try:
+            h = md5_file(abs_of[id(r)])
+        except OSError as e:
+            return (r, None, str(e))
+        with lock:
+            done[0] += 1
+            if done[0] % 500 == 0 or done[0] == len(todo):
+                rate = done[0] / max(time.time() - t0, 0.001)
+                eta = (len(todo) - done[0]) / max(rate, 0.001)
+                err("  hashed %d/%d (%.0f files/s, ETA %dm%02ds)" %
+                    (done[0], len(todo), rate, eta // 60, eta % 60))
+        return (r, h, None)
+
+    hash_errs = 0
+    with ThreadPoolExecutor(max_workers=max(1, args.threads)) as ex:
+        for r, h, e in ex.map(hash_one, todo):
+            if h is None:
+                r["err"] = e
+                hash_errs += 1
+                continue
+            r["md5"] = h
+            cache_f.write("%s\t%d\t%s\t%s\n" % (r["abs"], r["size"], r["mtime"], h))
+            pend[0] += 1
+            if pend[0] % 200 == 0:
+                cache_f.flush()
+    cache_f.flush()
+    cache_f.close()
+    if hash_errs:
+        err("WARN: %d files could not be read/hashed (excluded from the upload)" % hash_errs)
+
+    # ---- 3. dedup: remote first, then source order, then path order --------
+    seen = {}           # md5 -> (source index, abs)
+    uploads = [[] for _ in sources]
+    already_remote = []  # content already in the cloud
+    local_dupes = []     # content duplicated across/within local sources
+    for si, src in enumerate(sources):
+        for r in sorted(src["files"], key=lambda x: x["rel"]):
+            if r["md5"] is None:
+                continue
+            if r["md5"] in remote_md5:
+                already_remote.append([r["abs"], r["md5"], remote_md5[r["md5"]]])
+                continue
+            if r["md5"] in seen:
+                wsi, wabs = seen[r["md5"]]
+                local_dupes.append([r["abs"], wabs, "source %d" % wsi])
+                continue
+            seen[r["md5"]] = (si, r["abs"])
+            uploads[si].append(r["rel"])
+
+    # ---- 4. outputs ----------------------------------------------------------
+    cmds = []
+    for si, src in enumerate(sources):
+        lst = os.path.join(args.out, "upload-%d.txt" % si)
+        with open(lst, "w", encoding="utf-8") as f:
+            f.write("\n".join(uploads[si]) + ("\n" if uploads[si] else ""))
+        dest = args.remote.rstrip("/") + ("/" + src["sub"] if src["sub"] else "")
+        cmds.append("rclone copy %s %s --files-from %s --checksum --progress --transfers %d --stats-one-line" %
+                    (src["root"], dest, lst, max(1, args.threads)))
+    def write_csv(name, header, rows):
+        if rows:
+            with open(os.path.join(args.out, name), "w", newline="", encoding="utf-8") as cf:
+                w = csv.writer(cf)
+                w.writerow(header)
+                w.writerows(rows)
+    write_csv("already-in-cloud.csv", ["local_path", "md5", "remote_path"], already_remote)
+    write_csv("local-duplicates.csv", ["loser_path", "winner_path", "winner_source"], local_dupes)
+
+    err("summary: %d to upload, %d already in the cloud (skipped), %d local duplicates (skipped)" %
+        (sum(len(u) for u in uploads), len(already_remote), len(local_dupes)))
+    for c in cmds:
+        err("RUN: " + c)
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
