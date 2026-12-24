@@ -124,8 +124,11 @@ def main():
         err("ERROR: rclone not found - install it (sudo apt install rclone) or pass --rclone.")
         sys.exit(2)
     if proc.returncode != 0:
-        err("ERROR: rclone lsf failed: %s" % proc.stderr.strip())
-        sys.exit(2)
+        if "directory not found" in proc.stderr:
+            err("remote folder does not exist yet - starting fresh (nothing to skip)")
+        else:
+            err("ERROR: rclone lsf failed: %s" % proc.stderr.strip())
+            sys.exit(2)
     remote_md5 = {}      # md5 -> remote path (first seen)
     for line in proc.stdout.splitlines():
         if not line.strip():

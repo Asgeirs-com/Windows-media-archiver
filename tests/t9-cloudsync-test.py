@@ -10,7 +10,7 @@ Verifies the cloud-upload preparation flow:
   - the MD5 cache makes reruns cost nothing
 
 Usage: python3 tests/t9-cloudsync-test.py   (from the repo root)
-Expected result: T9 PASSED: 13 checks.
+Expected result: T9 PASSED: 15 checks.
 """
 import hashlib
 import os
@@ -107,7 +107,23 @@ def main():
           "md5 cache written (6 entries)")
     check(not any("notes.txt" in l for l in r.stderr), "non-media ignored")
 
-    print("Phase 2: rerun (cache)")
+    print("Phase 2: fresh remote (no folder yet)")
+    stub2 = os.path.join(ROOT, "fresh-rclone.sh")
+    with open(stub2, "w", encoding="utf-8") as f:
+        f.write('#!/bin/sh\necho "Failed to lsf: error in ListJSON: directory not found" >&2\nexit 1\n')
+    os.chmod(stub2, os.stat(stub2).st_mode | stat.S_IEXEC)
+    out2 = os.path.join(ROOT, "out2")
+    r = run([sys.executable, CLOUDSYNC,
+             "--remote", "jotta:MediaArchive",
+             "--source", arch,
+             "--out", out2, "--cfg", cfg, "--rclone", stub2, "--threads", "2"])
+    check(r.returncode == 0 and "starting fresh" in r.stderr,
+          "missing remote folder treated as fresh start (exit 0)")
+    check(open(os.path.join(out2, "upload-0.txt"), encoding="utf-8").read().split() ==
+          ["pics/aa.jpg", "pics/already.jpg", "pics/keep1.jpg"],
+          "fresh-remote upload list has everything (only bb.jpg deduped)")
+
+    print("Phase 3: rerun (cache)")
     r = run([sys.executable, CLOUDSYNC,
              "--remote", "jotta:MediaArchive",
              "--source", arch,
