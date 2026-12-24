@@ -10,8 +10,9 @@ Verifies the cloud-upload preparation flow:
   - the MD5 cache makes reruns cost nothing
 
 Usage: python3 tests/t9-cloudsync-test.py   (from the repo root)
-Expected result: T9 PASSED: 19 checks.
+Expected result: T9 PASSED: 20 checks.
 """
+import shlex
 import hashlib
 import os
 import shutil
@@ -52,8 +53,8 @@ def main():
     cfg = os.path.join(ROOT, "mediatypes.cfg")
     with open(cfg, "w", encoding="utf-8") as f:
         f.write("[photos]\ntool = exif\nextensions = jpg\n")
-    arch = os.path.join(ROOT, "archive")
-    raw = os.path.join(ROOT, "raw")
+    arch = os.path.join(ROOT, "archive dir")     # space: RUN lines must be quoted
+    raw = os.path.join(ROOT, "raw dir")
     for sub, data in (("pics/keep1.jpg", c2), ("pics/already.jpg", c1),
                       ("pics/aa.jpg", c3), ("pics/bb.jpg", c3)):
         p = os.path.join(arch, *sub.split("/"))
@@ -99,6 +100,11 @@ def main():
           "rclone commands printed with --files-from and --checksum")
     check("jotta:MediaArchive/inbox/M-TEST0001" in r.stderr,
           "second source gets its remote subpath")
+    run_lines = [l[5:] for l in r.stderr.splitlines() if l.startswith("RUN: ")]
+    check(len(run_lines) == 2 and
+          all(shlex.split(l)[2] == d for l, d in
+              zip(run_lines, (arch, raw))),
+          "RUN lines survive shell parsing (paths with spaces stay quoted)")
     check("remote: 1 files with MD5" in r.stderr, "remote listing parsed")
     check("3 to upload, 1 already in the cloud (skipped), 2 local duplicates (skipped)" in r.stderr,
           "summary counts")
@@ -151,7 +157,8 @@ def main():
     rem3 = list(__import__("csv").reader(open(os.path.join(out3, "already-in-cloud.csv"), encoding="utf-8")))
     check(len(rem3) >= 2 and any(row[2] == "old/summer2.jpg" for row in rem3),
           "already-in-cloud.csv points to the OLD remote path for c5")
-    check("jotta:MediaArchive/inbox" not in r.stderr and "rclone copy %s jotta:MediaArchive" % arch in r.stderr,
+    check("jotta:MediaArchive/inbox" not in r.stderr and
+          "rclone copy %s jotta:MediaArchive" % shlex.quote(arch) in r.stderr,
           "upload destination stays --remote (MediaArchive), not the dedup root")
     os.unlink(os.path.join(arch, "pics", "c5.jpg"))   # restore the fixture for phase 4
 

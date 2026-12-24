@@ -35,6 +35,7 @@ import argparse
 import csv
 import hashlib
 import os
+import shlex
 import subprocess
 import sys
 import threading
@@ -275,7 +276,7 @@ def main():
             f.write("\n".join(uploads[si]) + ("\n" if uploads[si] else ""))
         dest = args.remote.rstrip("/") + ("/" + src["sub"] if src["sub"] else "")
         cmds.append("rclone copy %s %s --files-from %s --checksum --progress --transfers %d --stats-one-line" %
-                    (src["root"], dest, lst, max(1, args.threads)))
+                    (shlex.quote(src["root"]), shlex.quote(dest), shlex.quote(lst), max(1, args.threads)))
     def write_csv(name, header, rows):
         if rows:
             with open(os.path.join(args.out, name), "w", newline="", encoding="utf-8") as cf:
