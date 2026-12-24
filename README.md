@@ -18,7 +18,7 @@ three-tier dedup, verified transfers, EXIF-date organization, and a SQLite index
 | [puller/bench-pull.py](puller/bench-pull.py) | Measure pull throughput; --threads N to test parallel scaling |
 | [tests/t2-test.ps1](tests/t2-test.ps1) | T2: enumerate-mode contract, Windows (asserts build version) |
 | [tests/t3-test.ps1](tests/t3-test.ps1) | T3: resolve-mode contract, Windows (two disks + pending case) |
-| [tests/t4-puller-test.py](tests/t4-puller-test.py) | T4: puller suite incl. threads, prefer-disk, legacy hashes, Linux (39 checks) |
+| [tests/t4-puller-test.py](tests/t4-puller-test.py) | T4: puller suite incl. threads, prefer-disk, legacy hashes, failure recording, Linux (43 checks) |
 | [tests/t8-localindex-test.py](tests/t8-localindex-test.py) | T8: local disk merge, localindex + puller end-to-end, Linux (22 checks) |
 | [tests/t9-cloudsync-test.py](tests/t9-cloudsync-test.py) | T9: cloudsync suite with a stub rclone, Linux (13 checks) |
 

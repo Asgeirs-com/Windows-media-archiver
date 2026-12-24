@@ -292,7 +292,7 @@ diskindexer.exe --resolve C:\T3out
 
 Automated: `python3 tests/t4-puller-test.py` (builds its own fake shares
 and manifests, runs pull/resume/strict-gate/allow-unconfirmed/finalize,
-22 checks). Manual equivalent:
+43 checks). Manual equivalent:
 
 Build a fake share and manifests (dup pair in photos, dup pair in clips, two
 unique archives, a `screenshot.png` in the source that the manifest correctly

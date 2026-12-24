@@ -266,6 +266,40 @@ def main():
     dup5 = list(csv.reader(open(os.path.join(archive5, "duplicates.csv"), encoding="utf-8")))
     check(len(dup5) == 2, "legacy duplicates.csv: header + one loser")
 
+    print("3e. Failure recording (missing source file)")
+    # a record whose file does not exist on the share: the pull must record
+    # the failure in pull-errors.jsonl, copy the rest, and exit 1 - without
+    # crashing the writer thread (regression: UnboundLocalError on the lazy
+    # error-file, which no earlier phase ever exercised)
+    fmans = os.path.join(root, "mans-fail")
+    os.makedirs(fmans, exist_ok=True)
+    fshare = os.path.join(root, "shares-fail", "a", "pics")
+    os.makedirs(fshare, exist_ok=True)
+    good = b"GOOD-CONTENT"
+    with open(os.path.join(fshare, "ok.jpg"), "wb") as f:
+        f.write(good)
+    with open(os.path.join(fmans, "manifest-%s-photos.jsonl" % A), "w", encoding="utf-8") as f:
+        f.write(json.dumps({"_meta": 1, "disk": A, "drive": "X:", "root": "X:\\",
+                            "stage": "photos", "scanned": "t", "resolved": "t"}) + "\n")
+        f.write(json.dumps({"stage": "photos", "path": "pics\\ok.jpg", "ext": "jpg",
+                            "size": len(good), "mtime": "2020-02-02T00:00:00Z",
+                            "fp": "sha256:" + sha(good), "sha256": sha(good), "err": None}) + "\n")
+        f.write(json.dumps({"stage": "photos", "path": "pics\\ghost.jpg", "ext": "jpg",
+                            "size": 55, "mtime": "2020-02-02T00:00:00Z",
+                            "fp": None, "sha256": None, "err": None}) + "\n")
+    archive6 = os.path.join(root, "archive6")
+    state6 = os.path.join(root, "state6", "copied.jsonl")
+    rF = run_pull(puller, os.path.join(fmans, "manifest-*.jsonl"),
+                  os.path.join(root, "shares-fail"), archive6, state6)
+    check(rF.returncode == 1, "missing source -> exit 1 (failure), no crash")
+    check("failed 1" in rF.stderr and "copied 1" in rF.stderr,
+          "good file copied, missing file recorded as failure")
+    check(os.path.exists(os.path.join(archive6, "pull-errors.jsonl")),
+          "pull-errors.jsonl created lazily on first failure")
+    errs6 = [json.loads(l) for l in open(os.path.join(archive6, "pull-errors.jsonl"), encoding="utf-8") if l.strip()]
+    check(len(errs6) == 1 and errs6[0]["src"] == "pics\\ghost.jpg",
+          "pull-errors.jsonl records the failed source path")
+
     print("4. Strict gate (unconfirmed probable duplicate)")
     mans2 = os.path.join(root, "manifests-unconfirmed")
     os.makedirs(mans2)

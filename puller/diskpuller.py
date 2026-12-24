@@ -23,6 +23,7 @@ Usage:
 import argparse
 import csv
 import datetime as dt
+import errno
 import glob
 import hashlib
 import json
@@ -360,6 +361,7 @@ def cmd_pull(args):
     res_q = queue.Queue()
     alloc_lock = threading.Lock()
     STOP = object()
+    disk_full = threading.Event()   # destination ENOSPC -> clean abort
 
     def worker():
         while True:
@@ -375,11 +377,18 @@ def cmd_pull(args):
                     sha = fp[7:]
             src = src_file(label_dirs[read_label], read_path)
             name = r["path"].split("\\")[-1]
-            with alloc_lock:
-                dst = dest_slot(args.dest, r["stage"], r.get("mtime"), name)
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                with open(dst + ".part", "wb"):
-                    pass   # reserve the name against parallel collisions
+            try:
+                with alloc_lock:
+                    dst = dest_slot(args.dest, r["stage"], r.get("mtime"), name)
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    with open(dst + ".part", "wb"):
+                        pass   # reserve the name against parallel collisions
+            except OSError as e:
+                res_q.put(("err", label, r["path"], "", "dest: " + str(e)))
+                if e.errno == errno.ENOSPC:
+                    disk_full.set()
+                    return
+                continue
             try:
                 got_sha = copy_verified(src, dst, r["size"], sha, r.get("mtime"))
                 rec = {"disk": label, "src": r["path"], "dst": dst,
@@ -394,10 +403,12 @@ def cmd_pull(args):
                     rec["alt_src"] = read_path
                 res_q.put(("ok", rec))
             except Exception as e:
+                if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+                    disk_full.set()      # disk filled mid-copy: stop feeding
                 res_q.put(("err", label, r["path"], dst, str(e)))
 
     def writer():
-        nonlocal copied, failures
+        nonlocal copied, failures, errors_f
         while True:
             item = res_q.get()
             if item is STOP:
@@ -436,6 +447,8 @@ def cmd_pull(args):
     alt_reads = 0
 
     for label, r in to_pull:
+        if disk_full.is_set():
+            break
         if (label, r["path"]) in already:
             skipped += 1
             continue
@@ -481,6 +494,10 @@ def cmd_pull(args):
             % alt_reads)
     if failures:
         err("Failures are listed in pull-errors.jsonl under the destination root.")
+    if disk_full.is_set():
+        err("FATAL: destination disk full - stopped early. Free space (or use a bigger"
+            " archive disk) and re-run the same command; completed files are resumed.")
+        return 3
     return 1 if failures else 0
 
 
