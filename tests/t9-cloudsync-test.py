@@ -10,7 +10,7 @@ Verifies the cloud-upload preparation flow:
   - the MD5 cache makes reruns cost nothing
 
 Usage: python3 tests/t9-cloudsync-test.py   (from the repo root)
-Expected result: T9 PASSED: 15 checks.
+Expected result: T9 PASSED: 19 checks.
 """
 import hashlib
 import os
@@ -123,7 +123,39 @@ def main():
           ["pics/aa.jpg", "pics/already.jpg", "pics/keep1.jpg"],
           "fresh-remote upload list has everything (only bb.jpg deduped)")
 
-    print("Phase 3: rerun (cache)")
+    print("Phase 3: account-wide dedup (--dedup-remote)")
+    c5 = b"R" * 77
+    with open(os.path.join(arch, "pics", "c5.jpg"), "wb") as f:
+        f.write(c5)
+    m1, m5 = md5(c1), md5(c5)
+    stub3 = os.path.join(ROOT, "dedup-rclone.sh")
+    with open(stub3, "w", encoding="utf-8") as f:
+        f.write('#!/bin/sh\n'
+                'case "$*" in\n'
+                '  *MediaArchive*) printf "' + m1 + ';old/IMG_0001.jpg\\n"; exit 0;;\n'
+                '  *) printf "' + m1 + ';old/IMG_0001.jpg\\n' + m5 + ';old/summer2.jpg\\n"; exit 0;;\n'
+                'esac\n'
+                'exit 1\n')
+    os.chmod(stub3, os.stat(stub3).st_mode | stat.S_IEXEC)
+    out3 = os.path.join(ROOT, "out3")
+    r = run([sys.executable, CLOUDSYNC,
+             "--remote", "jotta:MediaArchive",
+             "--dedup-remote", "jotta:",
+             "--source", arch,
+             "--out", out3, "--cfg", cfg, "--rclone", stub3, "--threads", "2"])
+    check(r.returncode == 0 and "listing jotta: ..." in r.stderr and "remote: 2 files with MD5" in r.stderr,
+          "listing follows --dedup-remote (account root), not the destination")
+    check(open(os.path.join(out3, "upload-0.txt"), encoding="utf-8").read().split() ==
+          ["pics/aa.jpg", "pics/keep1.jpg"],
+          "c5.jpg skipped: already in the account under an old path")
+    rem3 = list(__import__("csv").reader(open(os.path.join(out3, "already-in-cloud.csv"), encoding="utf-8")))
+    check(len(rem3) >= 2 and any(row[2] == "old/summer2.jpg" for row in rem3),
+          "already-in-cloud.csv points to the OLD remote path for c5")
+    check("jotta:MediaArchive/inbox" not in r.stderr and "rclone copy %s jotta:MediaArchive" % arch in r.stderr,
+          "upload destination stays --remote (MediaArchive), not the dedup root")
+    os.unlink(os.path.join(arch, "pics", "c5.jpg"))   # restore the fixture for phase 4
+
+    print("Phase 4: rerun (cache)")
     r = run([sys.executable, CLOUDSYNC,
              "--remote", "jotta:MediaArchive",
              "--source", arch,

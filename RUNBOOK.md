@@ -390,6 +390,11 @@ Then run the printed `rclone copy ... --files-from ...` commands, under tmux
 use the connection). Interrupted uploads resume by re-running the command.
 
 - `--checksum` + Jottacloud's MD5: every upload is verified end to end.
+- To skip content that already exists ANYWHERE in the Jotta account (old
+  backup eras under other folders), add: `--dedup-remote jotta:` - the MD5
+  listing then covers the whole account while uploads still go to
+  `MediaArchive`. The `already-in-cloud.csv` then shows the old remote path
+  each skipped file already lives at.
 - `already-in-cloud.csv` and `local-duplicates.csv` in `--out` are the audit
   trail of everything skipped, and where the cloud copy already had it.
 - MD5s are cached (`md5.cache`): re-running cloudsync after new pulls costs

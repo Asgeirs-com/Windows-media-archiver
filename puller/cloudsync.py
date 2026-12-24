@@ -106,6 +106,8 @@ def main():
     ap.add_argument("--out", required=True, help="directory for lists, reports and the md5 cache")
     ap.add_argument("--cfg", default="mediatypes.cfg")
     ap.add_argument("--rclone", default="rclone", help="rclone binary (a stub for testing)")
+    ap.add_argument("--dedup-remote", default=None,
+                    help="list MD5s from this path instead of --remote (account-wide skip, e.g. 'jotta:')")
     ap.add_argument("--threads", type=int, default=4)
     args = ap.parse_args()
 
@@ -114,10 +116,11 @@ def main():
     ext_stage = load_cfg(args.cfg)
 
     # ---- 1. the remote MD5 set (one listing walk) --------------------------
-    err("cloudsync %s: listing %s ..." % (VERSION, args.remote))
+    list_root = args.dedup_remote or args.remote
+    err("cloudsync %s: listing %s ..." % (VERSION, list_root))
     try:
         proc = subprocess.run(
-            [args.rclone, "lsf", args.remote, "--recursive", "--files-only",
+            [args.rclone, "lsf", list_root, "--recursive", "--files-only",
              "--hash", "MD5", "--format", "ph", "--separator", ";"],
             capture_output=True, text=True)
     except FileNotFoundError:
