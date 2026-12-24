@@ -225,17 +225,24 @@ def main():
         return (r, h, None)
 
     hash_errs = 0
-    with ThreadPoolExecutor(max_workers=max(1, args.threads)) as ex:
-        for r, h, e in ex.map(hash_one, todo):
-            if h is None:
-                r["err"] = e
-                hash_errs += 1
-                continue
-            r["md5"] = h
-            cache_f.write("%s\t%d\t%s\t%s\n" % (r["abs"], r["size"], r["mtime"], h))
-            pend[0] += 1
-            if pend[0] % 200 == 0:
-                cache_f.flush()
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, args.threads)) as ex:
+            for r, h, e in ex.map(hash_one, todo):
+                if h is None:
+                    r["err"] = e
+                    hash_errs += 1
+                    continue
+                r["md5"] = h
+                cache_f.write("%s\t%d\t%s\t%s\n" % (r["abs"], r["size"], r["mtime"], h))
+                pend[0] += 1
+                if pend[0] % 200 == 0:
+                    cache_f.flush()
+    except KeyboardInterrupt:
+        cache_f.flush()
+        cache_f.close()
+        err("INTERRUPTED - %d of %d hashed; every hash is cached."
+            " Re-run the same command to resume." % (reused + done[0], reused + len(todo)))
+        sys.exit(130)
     cache_f.flush()
     cache_f.close()
     if hash_errs:
