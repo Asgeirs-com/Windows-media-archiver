@@ -351,6 +351,13 @@ archived directly. Covered by T8 (`tests/t8-localindex-test.py`).
   cumulative progress. For long pulls, run detached (`tmux` or `nohup`).
 - **"Permission denied" writing to /srv/**: see the ownership note in
   section 4 - chown once and run as user, or run everything with sudo.
+- **Pulled into a bare /mnt/archive after a reboot**: the archive disk does NOT
+  remount by itself; the pull then fills a plain directory on the SYSTEM
+  disk (symptoms: "No space left on device" on tiny files, root filesystem
+  at 100%). The puller now refuses non-mounted --dest (exit 2). Fix: mount
+  the archive disk, move the stray data into it at the same paths (state
+  entries stay true), then re-run the pull to resume. Check with:
+  `findmnt /mnt/archive`.
 
 ## 9. Cloud backup and overflow (Jottacloud via rclone)
 

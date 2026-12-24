@@ -133,7 +133,7 @@ def main():
     r = run([sys.executable, PULLER, "pull",
              "--manifest", os.path.join(out, "manifest-*.jsonl"),
              "--src-root", ROOT, "--dest", arch, "--state", state,
-             "--threads", "2", "--allow-unconfirmed"])
+             "--threads", "2", "--allow-unconfirmed", "--allow-unmounted-dest"])
     print(r.stderr.rstrip())
     check(r.returncode == 0, "pull exit 0 (share matching found the local dir)")
     check("copied 4" in r.stderr and "failed 0" in r.stderr,

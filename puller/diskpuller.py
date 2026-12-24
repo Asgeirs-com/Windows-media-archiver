@@ -317,6 +317,18 @@ def cmd_pull(args):
         return 1
 
     os.makedirs(args.dest, exist_ok=True)
+    # A --dest that is not a mount point is how a full SYSTEM disk happens:
+    # after a reboot the archive disk does not remount, and the pull happily
+    # fills the bare directory on the root filesystem. Refuse that.
+    if not os.path.ismount(args.dest):
+        if not getattr(args, "allow_unmounted_dest", False):
+            err("ERROR: --dest %s is not a mount point. Mount the archive disk first"
+                " (after a reboot it does NOT remount by itself). If you really want"
+                " to write into a plain directory, pass --allow-unmounted-dest." % args.dest)
+            return 2
+        err("WARN: --dest %s is not a mount point; writing into a directory on the"
+            " system filesystem." % args.dest)
+
     os.makedirs(os.path.dirname(args.state) or ".", exist_ok=True)
     state_f = open(args.state, "a", encoding="utf-8")
     errors_path = os.path.join(args.dest, "pull-errors.jsonl")
@@ -688,6 +700,8 @@ def main():
                    help="directory containing the mounted Windows share(s); each disk is matched to its share by fingerprint")
     p.add_argument("--dest", required=True, help="destination root on the external disk")
     p.add_argument("--state", default="copied.jsonl", help="append-only state file (resume log)")
+    p.add_argument("--allow-unmounted-dest", action="store_true",
+                    help="permit --dest that is not a mount point (tests, small pilots)")
     p.add_argument("--threads", type=int, default=1,
                     help="parallel copy workers (measure with bench-pull.py first; 4 is a good default on wired gigabit)")
     p.add_argument("--prefer-disk", action="append", default=[], dest="prefer_disk",

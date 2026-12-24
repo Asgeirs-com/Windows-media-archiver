@@ -82,7 +82,8 @@ def write_manifest(dirpath, label, stage, records):
 def run_pull(puller, manifests, src, dest, state, extra=()):
     return subprocess.run(
         [sys.executable, puller, "pull", "--manifest", manifests,
-         "--src-root", src, "--dest", dest, "--state", state] + list(extra),
+         "--src-root", src, "--dest", dest, "--state", state,
+         "--allow-unmounted-dest"] + list(extra),
         capture_output=True, text=True)
 
 
@@ -299,6 +300,16 @@ def main():
     errs6 = [json.loads(l) for l in open(os.path.join(archive6, "pull-errors.jsonl"), encoding="utf-8") if l.strip()]
     check(len(errs6) == 1 and errs6[0]["src"] == "pics\\ghost.jpg",
           "pull-errors.jsonl records the failed source path")
+
+    print("3f. Mount-point gate (unmounted --dest refused)")
+    rG = subprocess.run(
+        [sys.executable, puller, "pull",
+         "--manifest", os.path.join(root, "manifests", "manifest-*.jsonl"),
+         "--src-root", os.path.join(root, "shares"), "--dest", os.path.join(root, "not-mounted"),
+         "--state", os.path.join(root, "gate-state.jsonl"), "--threads", "1"],
+        capture_output=True, text=True)
+    check(rG.returncode == 2 and "not a mount point" in rG.stderr,
+          "pull into a bare directory refused with a clear error (exit 2)")
 
     print("4. Strict gate (unconfirmed probable duplicate)")
     mans2 = os.path.join(root, "manifests-unconfirmed")
