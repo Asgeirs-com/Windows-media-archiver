@@ -565,9 +565,20 @@ mkdir -p ~/cloud4t && cd ~/cloud4t
 python3 cloudsync.py \
     --remote jotta:MediaArchive \
     --source "/media/<user>/<mount>:inbox/M-<label>" \
+    --md5-file phone-md5.txt --md5-file sync-md5.txt \
     --out ~/cloud4t --cfg mediatypes.cfg --threads 4
 # label = one letter + 8 hex of the disk UUID (same convention as always)
 ```
+
+The `--md5-file` flags (cloudsync 1.1+) close the mountpoint gap: the
+MediaArchive listing cannot see the Photos (phone trove) or Sync (DCIM)
+mountpoints, but their MD5s were captured in the audit files. Copy
+`phone-md5.txt` and `sync-md5.txt` from the Lubuntu box (plain text,
+a few MB) to the other machine first; cloudsync then skips any disk
+file whose content already lives in those areas, and the audit CSV
+records the skip as `md5-file:<name>`. The files tolerate all project
+formats (lsf, audit listings, md5.cache), so a reference cache from
+another machine works too.
 
 Then run the printed rclone copy commands under tmux. Caveats:
 

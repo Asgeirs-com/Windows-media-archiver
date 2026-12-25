@@ -43,7 +43,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
-VERSION = "1.0"
+VERSION = "1.1"
 
 
 def err(msg):
@@ -109,6 +109,13 @@ def main():
     ap.add_argument("--rclone", default="rclone", help="rclone binary (a stub for testing)")
     ap.add_argument("--dedup-remote", default=None,
                     help="list MD5s from this path instead of --remote (account-wide skip, e.g. 'jotta:')")
+    ap.add_argument("--md5-file", action="append", default=[], metavar="FILE",
+                    help="load extra MD5s from a file into the dedup set - repeatable. "
+                         "Accepts any of the project formats (lsf 'md5;path', audit "
+                         "'md5\tpath\tsize', md5.cache 'abs\tsize\tmtime\tmd5'). "
+                         "Use for content the --remote/--dedup-remote listing cannot see: "
+                         "the Photos and Sync mountpoints (phone trove, Sync DCIM), or a "
+                         "reference set from another machine.")
     ap.add_argument("--threads", type=int, default=4)
     args = ap.parse_args()
 
@@ -149,6 +156,30 @@ def main():
         if h and h not in remote_md5:
             remote_md5[h] = p
     err("remote: %d files with MD5" % len(remote_md5))
+
+    # ---- 1b. extra MD5 sets from --md5-file (Photos/Sync mountpoints, ------
+    # ----      reference sets from other machines; those listings cannot ----
+    # ----      be polled via lsf on this account, so we ingest their MD5s) --
+    for mf in args.md5_file:
+        added = 0
+        try:
+            with open(mf, encoding="utf-8") as fh:
+                for line in fh:
+                    toks = [t for t in line.replace(";", "\t").split("\t") if t.strip()]
+                    if not toks:
+                        continue
+                    h = None
+                    if is_md5(toks[0].strip()):
+                        h = toks[0].strip()
+                    elif is_md5(toks[-1].strip()):
+                        h = toks[-1].strip()
+                    if h and h not in remote_md5:
+                        remote_md5[h] = "md5-file:%s" % os.path.basename(mf)
+                        added += 1
+        except OSError as e:
+            err("ERROR: cannot read --md5-file %s: %s" % (mf, e))
+            sys.exit(2)
+        err("md5-file %s: +%d new MD5s (merged dedup set: %d)" % (mf, added, len(remote_md5)))
 
     # ---- 2. enumerate + MD5 the sources (cached, incremental) --------------
     cache_path = os.path.join(args.out, "md5.cache")
