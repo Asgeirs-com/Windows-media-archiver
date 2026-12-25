@@ -1,8 +1,8 @@
 
 # DESIGN — Windows Media Disk Migration
 
-Migrate family photos and videos from old Windows hard disks to a new external
-exFAT harddisk via a Linux machine: hash-verified, duplicate-free, organized by
+Migrate family photos and videos from hard disks to a new external
+exFAT harddisk or the Cloud via a Linux machine: hash-verified, duplicate-free, organized by
 EXIF date, fully indexed in SQLite.
 
 **Status:** implemented and tested (Python side: end-to-end on synthetic data;
