@@ -405,4 +405,92 @@ use the connection). Interrupted uploads resume by re-running the command.
   clips and NTFS pulls, then finalize.
 - If you finalize later (EXIF-date reorganization), already-uploaded cloud
   copies keep their uploaded layout; cloudsync skips re-uploading them
+
+## 10. Accessing Jottacloud mobile-app photos from rclone
+
+Photos uploaded by the Jotta mobile app are INVISIBLE to a default rclone
+remote - the account walk only sees the Archive area. They are not hidden
+and not lost: they live under a different mountpoint of the built-in device.
+Discovered by experiment, Dec 2026:
+
+The storage model (matters before anything else):
+
+- The web UI shows three areas: Sync, Backup, Archive.
+- A default rclone remote is `device=Jotta, mountpoint=Archive` - it sees
+  ONLY the Archive area, which is why a full account walk can show a
+  nearly empty account while the web timeline shows thousands of photos.
+- The built-in `Jotta` device exposes these mountpoints:
+  `Archive, Photos, Shared, Sync`.
+- Mobile-app photo backups live under mountpoint **Photos**, organized as
+  year folders (2021/, 2022/, ...). The web photo timeline aggregates
+  images from all areas, which is what makes the photos look "somewhere"
+  without revealing where.
+- Old desktop clients register as separate devices in the config prompt.
+  Removing a stale device does NOT affect the Photos area; a removed
+  device's own files go to Trash for 30 days - check Trash before assuming
+  anything was lost.
+
+Step by step (once, all read-only against the cloud):
+
+```bash
+rclone config
+#  n) new remote
+#  name: jottaphone
+#  type: jottacloud
+#  "Use a non-standard device/mountpoint?" -> y    # default (n) is Archive-only!
+#  config_device      -> Jotta     (the built-in device)
+#  config_mountpoint  -> Photos    (the mobile timeline; listed as option 2)
+rclone lsd jottaphone:          # year folders: 2021, 2022, ...
+```
+
+Zero-download inventory and overlap audit against the local archive:
+
+```bash
+rclone lsf jottaphone: --recursive --files-only --hash MD5 \
+    > /srv/state/cloud/phone-md5.txt
+wc -l /srv/state/cloud/phone-md5.txt
+
+python3 - <<'EOF'
+phone = {}
+for line in open("/srv/state/cloud/phone-md5.txt", encoding="utf-8"):
+    if ";" in line:
+        h, p = line.strip().split(";", 1)
+        phone[h] = p
+arch = set()
+for line in open("/srv/state/cloud/md5.cache", encoding="utf-8"):
+    parts = line.rstrip("\n").split("\t")
+    if len(parts) == 4:
+        arch.add(parts[3])
+overlap = [h for h in phone if h in arch]
+print("phone photos in cloud:", len(phone))
+print("local archive md5s:", len(arch))
+print("ALREADY IN ARCHIVE:", len(overlap))
+print("unique to the phone:", len(phone) - len(overlap))
+EOF
+```
+
+The last two numbers decide the plan: heavy overlap means ingestion is
+cheap; light overlap means the phone is a genuinely new photo source.
+
+Ingestion (planned; same flow as any other disk, winners-only download):
+
+```bash
+mkdir -p /mnt/jottaphone
+rclone mount jottaphone: /mnt/jottaphone --read-only --daemon
+python3 puller/localindex.py index /mnt/jottaphone M-JOTTAPHONE --cfg mediatypes.cfg
+python3 puller/diskpuller.py pull /mnt/jottaphone M-JOTTAPHONE ...   # see section 7
+```
+
+The collider dedups against the archive by content, so only photos that
+are genuinely new are downloaded, and they land in the EXIF-dated archive
+tree like any other source.
+
+Cautions:
+
+- `rclone config` prints live OAuth tokens; never paste the config block
+  into tickets, forums, or chats.
+- Do not copy rclone configs between machines: Jotta's token-family
+  reuse detection invalidates the family on both machines. Extra remotes
+  on the SAME machine (like jottaphone next to jotta) are fine.
+- Nothing here disturbs the phone: its backup keeps running untouched.
   (content dedup), so the cloud stays a content backup, not a layout mirror.
