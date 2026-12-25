@@ -45,7 +45,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
-VERSION = "1.2"
+VERSION = "1.3"
 
 
 def err(msg):
@@ -285,20 +285,69 @@ def main():
     pend = [0]
     lock = threading.Lock()
     done = [0]
+    bytes_done = [0]
     t0 = time.time()
+    todo_n = len(todo)
+    todo_bytes = sum(r["size"] for r in todo)
+    nthreads = max(1, args.threads)
+    live = sys.stderr.isatty()          # in-place panel on a terminal,
+    panel_len = nthreads + 1            # classic 500-file ticks in logs/tests
+    last_draw = [0.0]
+    cur = {}                            # thread slot -> (file name, size)
+    slot_map = {}                       # thread ident -> slot index
+
+    def panel():
+        el = max(time.time() - t0, 0.001)
+        mbps = bytes_done[0] / el / 1e6
+        eta = (todo_bytes - bytes_done[0]) / max(bytes_done[0], 1) * el
+        lines = ["[hash] %d/%d files  %.1f/%.1f GB  %.1f MB/s  ETA %dh%02dm" %
+                 (done[0], todo_n, bytes_done[0] / 1e9, todo_bytes / 1e9,
+                  mbps, eta // 3600, (eta % 3600) // 60)]
+        for i in range(nthreads):
+            st = cur.get(i)
+            if st:
+                lines.append("  t%d: %s (%.1f MB)" % (i + 1, st[0], st[1] / 1e6))
+            else:
+                lines.append("  t%d: -" % (i + 1))
+        if last_draw[0]:
+            sys.stderr.write("\x1b[%dA" % (panel_len - 1))
+        for ln in lines:
+            sys.stderr.write("\r\x1b[K" + ln + "\n")
+        sys.stderr.flush()
+        last_draw[0] = time.time()
+
+    def maybe_draw(force=False):
+        if not live:
+            return
+        if force or time.time() - last_draw[0] >= 0.3:
+            panel()
 
     def hash_one(r):
+        ident = threading.get_ident()
+        nm = os.path.basename(abs_of[id(r)])
+        if len(nm) > 48:
+            nm = "..." + nm[-45:]
+        with lock:
+            slot = slot_map.setdefault(ident, len(slot_map))
+            cur[slot] = (nm, r["size"])
+            maybe_draw()
         try:
             h = md5_file(abs_of[id(r)])
         except OSError as e:
+            with lock:
+                cur.pop(slot, None)
             return (r, None, str(e))
         with lock:
+            cur.pop(slot, None)
             done[0] += 1
-            if done[0] % 500 == 0 or done[0] == len(todo):
+            bytes_done[0] += r["size"]
+            if live:
+                maybe_draw(force=(done[0] == todo_n))
+            elif done[0] % 500 == 0 or done[0] == todo_n:
                 rate = done[0] / max(time.time() - t0, 0.001)
-                eta = (len(todo) - done[0]) / max(rate, 0.001)
+                eta = (todo_n - done[0]) / max(rate, 0.001)
                 err("  hashed %d/%d (%.0f files/s, ETA %dm%02ds)" %
-                    (done[0], len(todo), rate, eta // 60, eta % 60))
+                    (done[0], todo_n, rate, eta // 60, eta % 60))
         return (r, h, None)
 
     hash_errs = 0
