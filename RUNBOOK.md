@@ -472,6 +472,26 @@ EOF
 The last two numbers decide the plan: heavy overlap means ingestion is
 cheap; light overlap means the phone is a genuinely new photo source.
 
+AUDIT RESULT (Dec 25, this account): 40,399 files / 529.9 GB;
+5,377 already archived (13%); 35,022 unique (87%). The 13 MB/file average
+means the timeline includes VIDEOS, not only photos.
+
+Two mountpoint quirks to know (cost hours to find, seconds to read):
+
+- `lsf --recursive` from the ROOT of the Photos mountpoint returns
+  NOTHING (limited-support mountpoint). Per-month listing works:
+  `rclone lsjson jottaphone:YYYY/MM --recursive --hash` serves files
+  WITH MD5s. `lsf --hash` shows no hashes on this mountpoint; use lsjson.
+- The inventory loop therefore walks months explicitly (72 lsjson calls,
+  a few minutes, zero downloads).
+
+Cloud-safety consequence (important): the phone files are ALREADY
+off-site in Jotta's Photos area. Ingestion is about the LOCAL archive
+copy; re-uploading them into MediaArchive adds no safety, only a
+unified tree. If that unified tree is ever wanted, extend cloudsync
+with `--dedup-md5-file <file>` (read MD5s from the audit listing)
+instead of re-uploading 530 GB.
+
 Ingestion (planned; same flow as any other disk, winners-only download):
 
 ```bash
