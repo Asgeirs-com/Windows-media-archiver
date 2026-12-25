@@ -36,14 +36,16 @@ import csv
 import hashlib
 import os
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
-VERSION = "1.1"
+VERSION = "1.2"
 
 
 def err(msg):
@@ -94,6 +96,29 @@ def md5_file(path):
 def is_md5(s):
     return len(s) == 32 and all(c in "0123456789abcdef" for c in s)
 
+def is_md5(s):
+    return len(s) == 32 and all(c in "0123456789abcdef" for c in s)
+
+
+def merge_md5_file(path, label, remote_md5):
+    """Parse one MD5 reference file into the dedup pool. Tolerates all
+    project formats (lsf 'md5;path', audit 'md5<TAB>path<TAB>size',
+    md5.cache 'abs<TAB>size<TAB>mtime<TAB>md5'). Returns count added."""
+    added = 0
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            toks = [t for t in line.replace(";", "\t").split("\t") if t.strip()]
+            if not toks:
+                continue
+            h = None
+            if is_md5(toks[0].strip()):
+                h = toks[0].strip()
+            elif is_md5(toks[-1].strip()):
+                h = toks[-1].strip()
+            if h and h not in remote_md5:
+                remote_md5[h] = label
+                added += 1
+    return added
 
 def fmt_mtime(t):
     return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -116,6 +141,12 @@ def main():
                          "Use for content the --remote/--dedup-remote listing cannot see: "
                          "the Photos and Sync mountpoints (phone trove, Sync DCIM), or a "
                          "reference set from another machine.")
+    ap.add_argument("--md5-remote", action="append", default=[], metavar="REMOTE_PATH",
+                    help="download MD5 reference files from this remote folder and merge "
+                         "them into the dedup set - repeatable. Central registry pattern: "
+                         "push reference files (e.g. phone-md5.txt, sync-md5.txt) to "
+                         "REMOTE_PATH once, then any machine harvests with full dedup "
+                         "without manual copies. Downloaded and parsed, not listed.")
     ap.add_argument("--threads", type=int, default=4)
     args = ap.parse_args()
 
@@ -157,29 +188,43 @@ def main():
             remote_md5[h] = p
     err("remote: %d files with MD5" % len(remote_md5))
 
-    # ---- 1b. extra MD5 sets from --md5-file (Photos/Sync mountpoints, ------
-    # ----      reference sets from other machines; those listings cannot ----
-    # ----      be polled via lsf on this account, so we ingest their MD5s) --
+    # ---- 1b. extra MD5 sets: --md5-file (local) / --md5-remote (cloud) ----
+    # ---- Covers content the --remote/--dedup-remote listing cannot see: ----
+    # ---- the Photos and Sync mountpoints, or another machine's set.     ----
     for mf in args.md5_file:
-        added = 0
         try:
-            with open(mf, encoding="utf-8") as fh:
-                for line in fh:
-                    toks = [t for t in line.replace(";", "\t").split("\t") if t.strip()]
-                    if not toks:
-                        continue
-                    h = None
-                    if is_md5(toks[0].strip()):
-                        h = toks[0].strip()
-                    elif is_md5(toks[-1].strip()):
-                        h = toks[-1].strip()
-                    if h and h not in remote_md5:
-                        remote_md5[h] = "md5-file:%s" % os.path.basename(mf)
-                        added += 1
+            added = merge_md5_file(mf, "md5-file:%s" % os.path.basename(mf), remote_md5)
         except OSError as e:
             err("ERROR: cannot read --md5-file %s: %s" % (mf, e))
             sys.exit(2)
         err("md5-file %s: +%d new MD5s (merged dedup set: %d)" % (mf, added, len(remote_md5)))
+
+    # --md5-remote: a cloud registry is DOWNLOADED and parsed, not listed -
+    # an lsf listing would return the MD5 of the registry FILE itself.
+    for mr in args.md5_remote:
+        err("md5-remote: fetching %s ..." % mr)
+        tmp = tempfile.mkdtemp(prefix="cloudsync-registry-")
+        proc = subprocess.run(
+            [args.rclone, "copy", mr, tmp, "--transfers", str(max(1, args.threads))],
+            capture_output=True, text=True)
+        if proc.returncode != 0:
+            shutil.rmtree(tmp, ignore_errors=True)
+            if "directory not found" in proc.stderr:
+                err("WARN: %s does not exist - no registry MD5s merged" % mr)
+                continue
+            err("ERROR: rclone copy failed on %s: %s" % (mr, proc.stderr.strip()))
+            sys.exit(2)
+        added = 0
+        for fn in sorted(os.listdir(tmp)):
+            fp = os.path.join(tmp, fn)
+            if not os.path.isfile(fp):
+                continue
+            try:
+                added += merge_md5_file(fp, "md5-remote:%s/%s" % (mr.rstrip("/"), fn), remote_md5)
+            except OSError as e:
+                err("WARN: cannot parse registry file %s: %s" % (fn, e))
+        shutil.rmtree(tmp, ignore_errors=True)
+        err("md5-remote %s: +%d new MD5s (merged dedup set: %d)" % (mr, added, len(remote_md5)))
 
     # ---- 2. enumerate + MD5 the sources (cached, incremental) --------------
     cache_path = os.path.join(args.out, "md5.cache")

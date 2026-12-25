@@ -580,6 +580,29 @@ records the skip as `md5-file:<name>`. The files tolerate all project
 formats (lsf, audit listings, md5.cache), so a reference cache from
 another machine works too.
 
+Central registry (cloudsync 1.2+, for harvesting from ANY machine):
+push the reference files to the cloud ONCE from a machine that has
+them, then every future machine pulls its own dedup references:
+
+```bash
+# once, on a machine holding the audit files:
+rclone copy /srv/state/cloud/phone-md5.txt jotta:MediaArchive/.md5-registry/
+rclone copy /srv/state/cloud/sync-md5.txt  jotta:MediaArchive/.md5-registry/
+
+# then, on ANY machine:
+python3 cloudsync.py --remote jotta:MediaArchive \
+    --source "<disk-mount>:inbox/M-<label>" \
+    --md5-remote jotta:MediaArchive/.md5-registry \
+    --out <dir> --cfg mediatypes.cfg --threads 4
+```
+
+No manual file copying between machines; --md5-file remains for
+ad-hoc local sets. A registry is DOWNLOADED and parsed, never
+listed - an lsf listing would return the MD5 of the registry text
+file itself, not the hashes inside it. Re-upload the registry when
+new blind-spot areas are audited. A missing --md5-remote path is a
+warning, not an error, so a stale command still harvests safely.
+
 Then run the printed rclone copy commands under tmux. Caveats:
 
 - The first step downloads the remote MD5 listing (~300k files) once;
