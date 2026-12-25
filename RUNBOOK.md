@@ -533,4 +533,54 @@ Cautions:
   reuse detection invalidates the family on both machines. Extra remotes
   on the SAME machine (like jottaphone next to jotta) are fine.
 - Nothing here disturbs the phone: its backup keeps running untouched.
+
+## 11. Cloud-syncing a disk on ANOTHER Linux machine (cloudsync is portable)
+
+When a media disk lives in a different machine (e.g. a 4 TB disk with
+new + duplicate images found on another Linux box), the cloud itself is
+the dedup reference: everything already uploaded sits under
+jotta:MediaArchive, so cloudsync on that machine skips all duplicates
+without copying any local cache. cloudsync is stdlib-only Python; the
+remote listing method (lsf --hash on the Archive mountpoint) is verified
+to serve MD5s on this account.
+
+On the OTHER machine:
+
+```bash
+sudo apt install rclone            # python3 is present on any modern distro
+rclone config                      # n) new remote -> name: jotta
+                                   # type: jottacloud; answer n (default) to
+                                   # "non-standard device/mountpoint" ->
+                                   # Archive mountpoint, exactly right.
+                                   # DO NOT copy rclone.conf from the other
+                                   # machine: Jotta token-family reuse
+                                   # detection breaks BOTH machines.
+wget -O cloudsync.py  https://raw.githubusercontent.com/Asgeirs-com/Windows-media-archiver/main/puller/cloudsync.py
+wget -O mediatypes.cfg https://raw.githubusercontent.com/Asgeirs-com/Windows-media-archiver/main/mediatypes.cfg
+
+lsblk -o NAME,SIZE,UUID,MOUNTPOINTS     # identify the disk; note the UUID
+sudo mount -o remount,ro <mountpoint>    # fragile-disk rule: read-only
+
+mkdir -p ~/cloud4t && cd ~/cloud4t
+python3 cloudsync.py \
+    --remote jotta:MediaArchive \
+    --source "/media/<user>/<mount>:inbox/M-<label>" \
+    --out ~/cloud4t --cfg mediatypes.cfg --threads 4
+# label = one letter + 8 hex of the disk UUID (same convention as always)
+```
+
+Then run the printed rclone copy commands under tmux. Caveats:
+
+- The first step downloads the remote MD5 listing (~300k files) once;
+  minutes, no content. Local hashing of the disk follows.
+- Sequence uploads between machines: two parallel uploads share the
+  150 Mbit uplink. Finish one machine's queue before starting the next.
+- Archive-side clips are not yet in the cloud (photos-only era), so clip
+  duplicates between this disk and local-only archive clips will upload
+  as "new". Harmless: they dedup at the archive-merge stage later.
+- Rerunning cloudsync costs almost nothing (its own local md5.cache);
+  a zero-transfer rerun of the upload command is the completion proof.
+- Winners still need to reach the Lubuntu archive eventually (rsync the
+  unique list over, or attach the disk when possible). The cloud copy is
+  the safety net, not the archive - same rule as always.
   (content dedup), so the cloud stays a content backup, not a layout mirror.
