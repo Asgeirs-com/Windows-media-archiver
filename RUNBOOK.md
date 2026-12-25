@@ -492,6 +492,26 @@ unified tree. If that unified tree is ever wanted, extend cloudsync
 with `--dedup-md5-file <file>` (read MD5s from the audit listing)
 instead of re-uploading 530 GB.
 
+The Sync area (remote `jottasync`, mountpoint option 4 - standard, root
+recursion works): 2,100 files / 2,103 listed (a few without MD5), in
+DCIM/ (an old phone's camera roll) and Podcasts/. AUDIT (Dec 25):
+DCIM = 1,263 files, ZERO overlap with the archive, 1,263 unique - a
+small standalone treasure, ingest the same read-only way whenever
+convenient. The 654 already-archived matches all sit OUTSIDE DCIM
+(check what those non-DCIM, non-Podcast files are before deciding
+they matter). Podcasts = audio, out of the project's media scope.
+
+HOUSE RULE for this Jotta account (learned the hard way, Dec 25):
+- `lsf --hash` NEVER surfaces MD5s on ANY mountpoint here; parse zeros
+  from its output are a parse artifact, not an empty source.
+  `lsjson <path> --recursive --hash` ALWAYS serves MD5s. Use lsjson
+  for every audit/inventory on this account.
+- Root recursion: works on Sync; returns NOTHING on Photos (walk
+  per-month there).
+- Remotes: jotta=Archive, jottaphone=Photos (YYYY/MM/DD tree),
+  jottasync=Sync. Shared (area others shared TO you) unmapped, one
+  config value away.
+
 Ingestion (planned; same flow as any other disk, winners-only download):
 
 ```bash
