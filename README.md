@@ -1,8 +1,8 @@
 # windows-media-archiver
 
-Tools and design for migrating family photos and videos from old Windows hard
-disks onto a new external exFAT harddisk, via a Linux machine: global
-three-tier dedup, verified transfers, EXIF-date organization, and a SQLite index.
+Tools and design for migrating family photos and videos from different source
+disks onto a new external exFAT harddisk, or a Cloud. Via a Linux machine: global
+three-tier dedup, verified transfers, EXIF-date organization, and a index.
 
 | File | What it is |
 | --- | --- |
