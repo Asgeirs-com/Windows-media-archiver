@@ -534,6 +534,58 @@ Cautions:
   on the SAME machine (like jottaphone next to jotta) are fine.
 - Nothing here disturbs the phone: its backup keeps running untouched.
 
+## 12. The delete list: cloud trash as a negative reference (cloudsync 1.4)
+
+Deleted-in-cloud media must never be re-pushed from any source. The
+cloud trash is harvested into a delete-block set that every harvest
+honors, on every machine.
+
+One-time setup - discover the trash mountpoint on the account
+(same ladder as the Photos mountpoint):
+
+```bash
+rclone config          # new remote: jottatrash, type jottacloud,
+                       # "non-standard device/mountpoint?" -> y
+                       # device: Jotta; mountpoint: pick the trash
+                       # option from the prompt's own list (try it)
+rclone lsf jottatrash: --files-only | head        # does it list?
+rclone lsjson jottatrash: --recursive --hash | head -5   # house rule
+```
+
+If the trash is not reachable as a mountpoint, harvest its MD5s by
+whatever path works and save them as trash-md5.txt (format
+"md5<TAB>path<TAB>0") - the mechanism accepts any project format.
+
+Harvest and skip (add to ANY cloudsync run, including new-disk ones):
+
+```bash
+python3 cloudsync.py --remote jotta:MediaArchive \
+    --source "<disk>:inbox/M-<label>" \
+    --md5-remote jotta:MediaArchive/.md5-registry \
+    --trash-remote jottatrash: \
+    --out <dir> --cfg mediatypes.cfg --threads 4
+```
+
+- Matching files are skipped and recorded in skipped-as-trash.csv
+  (never uploaded). The set is saved to trash-md5.txt in --out.
+- SHARE the list: rclone copy trash-md5.txt to the .md5-registry -
+  every machine then honors the same deletions via --md5-remote.
+- Re-run the harvest after deleting new batches in the web UI; the
+  set only grows. rclone cloud deletions also land in trash, so
+  their MD5s join automatically.
+
+LOCAL archive delete report (files whose content is in cloud trash):
+
+```bash
+python3 cloudsync.py --remote jotta:MediaArchive \
+    --source "/mnt/archive:REPORT-ONLY" --trash-remote jottatrash: \
+    --out ~/trashreport --cfg mediatypes.cfg --threads 4
+# review ~/trashreport/skipped-as-trash.csv = the local delete list.
+# Deleting from the local archive stays a HUMAN decision - the CSV
+# is a report, and future uploads of those files are blocked either
+# way once the set is in place.
+```
+
 ## 11. Cloud-syncing a disk on ANOTHER Linux machine (cloudsync is portable)
 
 When a media disk lives in a different machine (e.g. a 4 TB disk with

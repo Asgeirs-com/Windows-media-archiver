@@ -301,6 +301,23 @@ CREATE INDEX idx_files_sha ON files(sha256);
       the registry; iOS needs the Files/Shortcuts route. Exploration
       item, low priority while desktops work.
 
+20. **The delete list: cloud trash as a NEGATIVE reference set**
+    (cloudsync 1.4). Deliberately deleted cloud content is harvested
+    from the trash area into a delete-block set: any file whose MD5
+    matches is NEVER uploaded from any source (recorded in
+    skipped-as-trash.csv), so deletions stick instead of resurrecting
+    from some local copy at the next harvest. The set saves to
+    trash-md5.txt and is shared across machines via the registry -
+    one list, every harvester honors it. Pointed at the LOCAL archive
+    as the source, the same mechanism produces the local delete
+    report (archive files whose content is in cloud trash); acting
+    on it stays a human decision (report-first, never auto-delete).
+    Priority order matters: the live-cloud set wins over trash
+    (content both live and trashed is still backed up - a skip, not
+    a suppression), trash wins over local-dupes. Re-harvest after
+    deleting new batches: rclone cloud deletions land in trash, so
+    their MD5s join the set automatically at the next run.
+
 ## 6. Failure modes and handling
 
 | Failure | Handling |

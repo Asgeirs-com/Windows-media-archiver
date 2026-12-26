@@ -45,7 +45,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
-VERSION = "1.3"
+VERSION = "1.4"
 
 
 def err(msg):
@@ -147,6 +147,12 @@ def main():
                          "push reference files (e.g. phone-md5.txt, sync-md5.txt) to "
                          "REMOTE_PATH once, then any machine harvests with full dedup "
                          "without manual copies. Downloaded and parsed, not listed.")
+    ap.add_argument("--trash-remote", action="append", default=[], metavar="REMOTE_PATH",
+                    help="harvest the cloud TRASH at this remote path into the delete-block "
+                         "set - repeatable. Files whose content matches are NEVER uploaded "
+                         "(skipped-as-trash.csv), so deleted media cannot be re-pushed from "
+                         "any source. The set is saved to trash-md5.txt in --out; push that "
+                         "to the .md5-registry to share the delete list across machines.")
     ap.add_argument("--threads", type=int, default=4)
     args = ap.parse_args()
 
@@ -225,6 +231,57 @@ def main():
                 err("WARN: cannot parse registry file %s: %s" % (fn, e))
         shutil.rmtree(tmp, ignore_errors=True)
         err("md5-remote %s: +%d new MD5s (merged dedup set: %d)" % (mr, added, len(remote_md5)))
+
+    # ---- 1c. the cloud TRASH: a NEGATIVE reference set (the delete list) ----
+    # ---- Content deliberately deleted in the cloud must never be re-pushed ----
+    # ---- from any source. Harvested once, saved to trash-md5.txt, shared   ----
+    # ---- via the registry like any other reference set.                    ----
+    trash_md5 = {}   # md5 -> trash path
+    for tr in args.trash_remote:
+        err("trash: listing %s ..." % tr)
+        try:
+            proc = subprocess.run(
+                [args.rclone, "lsf", tr, "--recursive", "--files-only",
+                 "--hash", "MD5", "--format", "ph", "--separator", ";"],
+                capture_output=True, text=True)
+        except FileNotFoundError:
+            err("ERROR: rclone not found - install it or pass --rclone.")
+            sys.exit(2)
+        if proc.returncode != 0:
+            if "directory not found" in proc.stderr:
+                err("WARN: trash path %s does not exist - no trash skip set" % tr)
+                continue
+            err("ERROR: rclone lsf failed on trash %s: %s" % (tr, proc.stderr.strip()))
+            sys.exit(2)
+        got = 0
+        for line in proc.stdout.splitlines():
+            if not line.strip():
+                continue
+            parts = [q for q in line.split(";") if q != ""]
+            if not parts:
+                continue
+            if len(parts) >= 2 and is_md5(parts[0]):
+                h, q = parts[0], parts[-1]
+            elif len(parts) >= 2 and is_md5(parts[-1]):
+                q, h = parts[0], parts[-1]
+            else:
+                continue
+            if h and h not in trash_md5:
+                trash_md5[h] = q
+                got += 1
+        if got == 0:
+            err("WARN: trash %s listed 0 files with MD5 - if the web UI shows "
+                "trash items, the path or root recursion is wrong (house rule: "
+                "try lsjson --recursive --hash per folder)" % tr)
+        else:
+            err("trash %s: %d files with MD5 (delete-block set: %d)" % (tr, got, len(trash_md5)))
+    if trash_md5:
+        tpath = os.path.join(args.out, "trash-md5.txt")
+        with open(tpath, "w", encoding="utf-8") as tf:
+            for h, q in sorted(trash_md5.items()):
+                tf.write("%s\t%s\t0\n" % (h, q))
+        err("delete list: %d MD5s -> %s" % (len(trash_md5), tpath))
+        err("SHARE (optional): rclone copy %s <your .md5-registry path>/" % shlex.quote(tpath))
 
     # ---- 2. enumerate + MD5 the sources (cached, incremental) --------------
     cache_path = os.path.join(args.out, "md5.cache")
@@ -378,6 +435,7 @@ def main():
     seen = {}           # md5 -> (source index, abs)
     uploads = [[] for _ in sources]
     already_remote = []  # content already in the cloud
+    skipped_trash = []   # content deliberately deleted in the cloud
     local_dupes = []     # content duplicated across/within local sources
     for si, src in enumerate(sources):
         for r in sorted(src["files"], key=lambda x: x["rel"]):
@@ -385,6 +443,9 @@ def main():
                 continue
             if r["md5"] in remote_md5:
                 already_remote.append([r["abs"], r["md5"], remote_md5[r["md5"]]])
+                continue
+            if r["md5"] in trash_md5:
+                skipped_trash.append([r["abs"], r["md5"], trash_md5[r["md5"]]])
                 continue
             if r["md5"] in seen:
                 wsi, wabs = seen[r["md5"]]
@@ -409,10 +470,13 @@ def main():
                 w.writerow(header)
                 w.writerows(rows)
     write_csv("already-in-cloud.csv", ["local_path", "md5", "remote_path"], already_remote)
+    write_csv("skipped-as-trash.csv", ["local_path", "md5", "trash_path"], skipped_trash)
     write_csv("local-duplicates.csv", ["loser_path", "winner_path", "winner_source"], local_dupes)
 
-    err("summary: %d to upload, %d already in the cloud (skipped), %d local duplicates (skipped)" %
-        (sum(len(u) for u in uploads), len(already_remote), len(local_dupes)))
+    err("summary: %d to upload, %d already in the cloud (skipped), "
+        "%d in cloud trash (skipped - delete list), %d local duplicates (skipped)" %
+        (sum(len(u) for u in uploads), len(already_remote),
+         len(skipped_trash), len(local_dupes)))
     for c in cmds:
         err("RUN: " + c)
     sys.exit(0)
