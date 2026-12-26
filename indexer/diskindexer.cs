@@ -59,6 +59,7 @@ namespace DiskIndexer
         public string Mtime;   // ISO-8601 UTC
         public string Fp;      // fingerprint: "sha256:<hex>" (fully hashed) | "p64:<hex>" (head+tail 64KB) | null (untouched)
         public string Sha256;  // full content hash, null until confirmed
+        public string Md5;    // cloud-tier content key (Jotta serves MD5); null unless fully hashed by 1.7+
         public string Err;     // null if ok
     }
 
@@ -138,7 +139,7 @@ namespace DiskIndexer
         #endregion
 
         // Bump on every behavior change; tests assert this so exe/test skew is caught.
-        const string Version = "1.6 (2026-12-17)";
+        const string Version = "1.7 (2026-12-26)";
 
         static int Main(string[] args)
         {
@@ -340,6 +341,7 @@ namespace DiskIndexer
                     r.Mtime = o.ContainsKey("mtime") ? o["mtime"] : null;
                     r.Fp = o.ContainsKey("fp") ? o["fp"] : null;
                     r.Sha256 = o.ContainsKey("sha256") ? o["sha256"] : null;
+                    r.Md5 = o.ContainsKey("md5") ? o["md5"] : null;
                     r.Err = o.ContainsKey("err") ? o["err"] : null;
                     if (r.RelPath == null) continue;
                     m.Recs.Add(r);
@@ -734,16 +736,19 @@ namespace DiskIndexer
                     Rec r = c.R;
                     string prev;
                     if (done.TryGetValue(r.RelPath, out prev) && prev.StartsWith("sha256:"))
-                    { r.Sha256 = prev.Substring(7); reuseCount++; continue; }
+                    { ApplyResumeValue(r, prev); reuseCount++; continue; }
                     string err;
-                    string sha = HashFile(root, r.RelPath, out err);
+                    string md5;
+                    string sha = HashFile(root, r.RelPath, out md5, out err);
                     myBytes += r.Size;
                     windowBytes += r.Size;
                     if (sha != null)
                     {
                         r.Sha256 = sha;
+                        r.Md5 = md5;
                         doneCount++;
-                        rw.Write(EscapeTsv(r.RelPath)); rw.Write('\t'); rw.WriteLine("sha256:" + sha);
+                        // 1.7: both keys in one resume line; ApplyResumeValue parses this back
+                        rw.Write(EscapeTsv(r.RelPath)); rw.Write('\t'); rw.WriteLine("sha256:" + sha + "|md5:" + md5);
                     }
                     else
                     {
@@ -907,10 +912,19 @@ namespace DiskIndexer
 
         static void ApplyResumeValue(Rec r, string v)
         {
-            if (v.StartsWith("sha256:")) { r.Fp = v; r.Sha256 = v.Substring(7); }
-            else if (v.StartsWith("p64:")) { r.Fp = v; }
-            else if (v.StartsWith("h16:")) { r.Fp = v; }
-            else { r.Sha256 = v; r.Fp = "sha256:" + v; }   // legacy entries from pre-fingerprint runs
+            // 1.7: full-hash resume lines may carry a second key: "sha256:<hex>|md5:<hex>".
+            // Strip it for the fp/sha fields; keep the md5 on the record.
+            int bar = v.IndexOf('|');
+            string b = bar >= 0 ? v.Substring(0, bar) : v;
+            if (bar >= 0)
+            {
+                int m5 = v.IndexOf("|md5:");
+                if (m5 >= 0) r.Md5 = v.Substring(m5 + 5);
+            }
+            if (b.StartsWith("sha256:")) { r.Fp = b; r.Sha256 = b.Substring(7); }
+            else if (b.StartsWith("p64:")) { r.Fp = b; }
+            else if (b.StartsWith("h16:")) { r.Fp = b; }
+            else { r.Sha256 = b; r.Fp = "sha256:" + b; }   // legacy entries from pre-fingerprint runs
         }
 
         static Dictionary<string, string> LoadResume(string path)
@@ -1156,31 +1170,37 @@ namespace DiskIndexer
             finally { FindClose(h); }
         }
 
-        static string HashFile(string root, string relPath, out string err)
+        static string HashFile(string root, string relPath, out string md5, out string err)
         {
+            // 1.7: computes BOTH SHA-256 and MD5 in the same pass. Stage 3 is
+            // disk-I/O-bound; the second hash costs no extra read and gives
+            // every fully-hashed file a permanent cloud-comparable key
+            // (Jotta serves MD5, not SHA).
+            md5 = null;
             // Open the plain path first: .NET Framework FileStream often rejects
             // "\\?\" device paths outright, and plain paths work for everything
             // under 260 chars (the common case). Only if that fails (genuinely
             // long path) do we retry with the "\\?\" form. Found by test T2.
             string plain = root + "\\" + relPath;
-            string firstErr;
-            string sha = TryHash(plain, out firstErr);
-            if (sha != null) { err = null; return sha; }
+            string firstErr; string m;
+            string sha = TryHash(plain, out m, out firstErr);
+            if (sha != null) { md5 = m; err = null; return sha; }
             string secondErr;
-            sha = TryHash("\\\\?\\" + plain, out secondErr);
-            if (sha != null) { err = null; return sha; }
+            sha = TryHash("\\\\?\\" + plain, out m, out secondErr);
+            if (sha != null) { md5 = m; err = null; return sha; }
             err = secondErr != null ? secondErr : firstErr;
             return null;
         }
 
-        static string TryHash(string path, out string err)
+        static string TryHash(string path, out string md5, out string err)
         {
-            err = null;
+            err = null; md5 = null;
             try
             {
                 using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read,
                     FileShare.Read | FileShare.Write | FileShare.Delete))
                 using (SHA256 sha = SHA256.Create())
+                using (MD5 md = MD5.Create())
                 {
                     byte[] buf = new byte[4 * 1024 * 1024];
                     int n;
@@ -1188,8 +1208,11 @@ namespace DiskIndexer
                     {
                         Interlocked.Add(ref _bytesHashed, n);
                         sha.TransformBlock(buf, 0, n, null, 0);
+                        md.TransformBlock(buf, 0, n, null, 0);
                     }
                     sha.TransformFinalBlock(buf, 0, 0);
+                    md.TransformFinalBlock(buf, 0, 0);
+                    md5 = Hex(md.Hash);
                     return Hex(sha.Hash);
                 }
             }
@@ -1218,6 +1241,8 @@ namespace DiskIndexer
                     else sb.Append("\"fp\":null,");
                     if (r.Sha256 != null) sb.Append("\"sha256\":").Append(Json(r.Sha256)).Append(",");
                     else sb.Append("\"sha256\":null,");
+                    if (r.Md5 != null) sb.Append("\"md5\":").Append(Json(r.Md5)).Append(",");
+                    else sb.Append("\"md5\":null,");
                     if (r.Err != null) sb.Append("\"err\":").Append(Json(r.Err));
                     else sb.Append("\"err\":null");
                     sb.Append("}");

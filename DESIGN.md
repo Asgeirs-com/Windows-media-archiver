@@ -1,8 +1,8 @@
 
 # DESIGN — Windows Media Disk Migration
 
-Migrate family photos and videos from hard disks to a new external
-exFAT harddisk or the Cloud via a Linux machine: hash-verified, duplicate-free, organized by
+Migrate family photos and videos from old Windows hard disks to a new external
+exFAT harddisk via a Linux machine: hash-verified, duplicate-free, organized by
 EXIF date, fully indexed in SQLite.
 
 **Status:** implemented and tested (Python side: end-to-end on synthetic data;
@@ -51,7 +51,7 @@ the network, so duplicate content is never transferred.
 | --- | --- | --- |
 | `indexer/diskindexer.cs` | Windows | Enumerate configured stages, hash dedup candidates, write JSONL manifests. Zero install: compiles with the .NET Framework `csc.exe` already on the machine (C# 5 compatible). |
 | `puller/localindex.py` | Linux | Enumerates a locally mounted disk (old NTFS partition) into standard manifests, dedup-aware of the archive via the pull state; full-sha colliders, archive duplicates reported not re-copied. |
-| `puller/cloudsync.py` | Linux | Prepares deduplicated rclone uploads to Jottacloud: global remote-MD5 skip (any era, any path), cross-source dedup, cached MD5s; rclone does the verified transfers. |
+| `puller/cloudsync.py` | any OS (Python stdlib) | Prepares deduplicated rclone uploads to Jottacloud: global remote-MD5 skip, cross-source dedup, cached MD5s, extra reference sets (`--md5-file` local, `--md5-remote` cloud registry), live hashing panel; rclone does the verified transfers. Runs on ANY machine with the disk attached - the cloud itself is the dedup reference. |
 | `puller/diskpuller.py` | Linux | `pull`: verified, resumable, dedup-aware copy from SMB. `finalize`: metadata pass, EXIF-date reorganize, SQLite build. Python 3.8+, standard library only. |
 | `mediatypes.cfg` | both | Stage definitions (extensions + handler). Must stay identical on both machines. |
 | `RUNBOOK.md` | both | Operational procedure, start to finish. |
@@ -217,6 +217,89 @@ CREATE INDEX idx_files_sha ON files(sha256);
     post-migration on the Linux side by a perceptual-hash REPORT (human
     decides, nothing is auto-deleted). Cost note: near-dupes with different
     sizes cost the migration nothing, different sizes never even collide.
+
+13. **Cloud tier: one-way safety net, never the archive** (Dec 23-25).
+    rclone with the native jottacloud backend does verified transfers
+    (`--checksum`, MD5 is the account-wide currency). cloudsync prepares
+    deduplicated upload lists: global remote-MD5 skip, cross-source
+    dedup (earlier source wins), a local MD5 cache keyed
+    `path+size+mtime` (rerun-safe, Ctrl+C-safe). New content lands in
+    `inbox/<disk-label>/`, never mixed with the curated tree. The cloud
+    copy protects against site loss; the local exFAT archive remains the
+    system of record.
+14. **Central MD5 registry** (cloudsync 1.2, Asgeir's design). Reference
+    MD5 sets for content the remote listing cannot see (the phone Photos
+    mountpoint, the Sync/DCIM area, another machine's sets) are pushed
+    to `MediaArchive/.md5-registry/` once; any harvesting machine pulls
+    them with `--md5-remote`. A registry is DOWNLOADED and parsed, never
+    listed: an `lsf` listing returns the MD5 of the registry text file
+    itself, not the hashes inside it. All project list formats parse
+    (lsf, audit, md5.cache). Missing registry = warning, not error.
+15. **Multi-machine harvesting.** cloudsync and localindex are stdlib
+    Python and run wherever the disk is attached; each machine
+    authenticates rclone itself (Jotta token-family reuse detection
+    breaks copied configs - never share rclone.conf). Because every
+    uploaded byte becomes a cloud-listed MD5, the cloud itself is the
+    machine-independent dedup reference: any machine can harvest any
+    source and push only content that is new to the WHOLE account.
+    Local `--md5-file` sets and the cloud registry coexist; skips are
+    labeled by origin in the audit CSV.
+16. **Dual content keys: SHA-256 for the pipeline, MD5 for the cloud**
+    (diskindexer 1.7). SHA-256 remains the identity of record (pull-time
+    verification, collider confirmed-split logic, test suites). Stage 3
+    now computes BOTH hashes in the same pass: tier-3 reads are
+    disk-I/O-bound, so the second hash costs no extra read, and every
+    fully-hashed file gains a permanent cloud-comparable key. Manifests
+    carry an `md5` column (tolerated when null by all consumers); resume
+    lines extend to `sha256:<hex>|md5:<hex>`; the legacy fp-form is
+    still honored. Known gap: entries confirmed BEFORE 1.7 carry
+    sha256 only - they can be re-hashed on demand, or accepted as-is
+    (the cloud side re-derives MD5 at upload time anyway).
+17. **Bitrot detection, in three layers.** Visible JPEG "block errors"
+    are displaced 8x8 macroblocks: corrupted bytes in the huffman stream
+    make the decoder resync at the next marker. Rot preserves file
+    SIZE (bits flip, length does not change), which powers a cheap
+    suspect filter: same size + different hash + same name/EXIF.
+    Layer 1: completing stage 3 (`--resolve` WITHOUT `--no-confirm`)
+    turns every same-fingerprint probable-duplicate pair into either
+    content-confirmed or a SPLIT - same size, same fp, different SHA
+    = near-certain rot pair on the old disks, good copy identified by
+    comparison. Layer 2: at merge time the puller computes full SHA
+    inline, so rotted copies fail to match their same-size archive
+    twins and surface as suspicious "new" files. Layer 3: the
+    perceptual-hash report (decision 12) pairs rot copies with their
+    intact twins across ALL sources; the human keeps the good one.
+    Uploads preserve corrupt bytes faithfully: `--checksum` protects
+    the pipe, not the content.
+18. **Content catalog (planned).** The project already records
+    everything needed to answer "where does content X live?" (manifests,
+    md5.cache, cloud listings, audit CSVs, the SQLite index) - but
+    scattered across machines and formats. A consolidated catalog
+    (catalog.db, built on the Linux box at finalize) joins per-file
+    hashes, sizes, names, EXIF dates, and EVERY known location: local
+    archive, each old disk, the Seagate, phone timeline, Sync, cloud
+    paths. Queries by hash / name / size / date power the rot hunt
+    (find all copies of X and their per-copy hashes), duplicate
+    understanding, and "which disk was that photo on" archaeology.
+19. **Roadmap** (design direction, not commitments):
+    - Cloud-to-local RESTORE: a reverse cloudsync - list the cloud,
+      diff against the local index, download what exists only in the
+      cloud (phone trove ingestion into the local archive; full
+      account restore after a loss).
+    - Cloud tree organization: reorganize MediaArchive into the
+      year/month structure natively used by the phone timeline -
+      driven from the FINAL local archive structure (post-finalize),
+      so the cloud mirrors the curated tree rather than inventing
+      one. Server-side move if the backend supports it; otherwise
+      copy-then-delete with dedup protection at every step.
+    - Cross-platform hardening: the Python tools are stdlib and
+      OS-neutral in principle; verify on macOS (the third reader of
+      the exFAT archive) and document per-OS runbooks. The C# indexer
+      stays Windows-bound by design (NTFS).
+    - Mobile harvesting: rclone runs under Termux on Android, so a
+      phone with a card reader could run cloudsync directly against
+      the registry; iOS needs the Files/Shortcuts route. Exploration
+      item, low priority while desktops work.
 
 ## 6. Failure modes and handling
 
@@ -387,17 +470,25 @@ the MD5 cache makes reruns free. 13 checks; must pass before a real upload.
 
 ## 8. Known limitations and future work
 
-- C# side not compile-tested yet (T1 outstanding; no .NET toolchain was
-  available in the authoring environment).
-- Near-duplicate detection (same photo, different bytes) is a separate
-  post-migration perceptual-hash report (decision 12); not part of the
-  migration-time contract.
+- Near-duplicate detection (same photo, different bytes) remains a
+  separate post-migration perceptual-hash report (decisions 12, 17);
+  visible bitrot is now a documented reality on two sources (NTFS disk,
+  Seagate Bilder).
+- Pre-1.7 confirmed groups carry SHA-256 but no MD5 (decision 16 gap).
+- The Photos and Sync Jotta mountpoints are listing-quirky on this
+  account (root recursion dead on Photos; `lsf --hash` never surfaces
+  MD5s) - audits use per-month `lsjson --recursive --hash` (the account
+  house rule, RUNBOOK section 10).
+- Clips on the archive side are not cloud-listed until the full-cfg
+  cloudsync pass runs; clip duplicates between local-only archive
+  content and a new source can therefore upload as "new" (harmless:
+  dedup catches them at archive-merge).
 - Duplicate winners with equal path length are picked lexicographically
   (arbitrary but recorded).
 - exiftool runs one batch per stage; on very large libraries a chunked
   invocation would bound memory.
-- Possible later: full hash pass over destination copies (canonical registry),
-  perceptual dedup (`imagehash`) for near-duplicates, `ddrescue` integration.
+- Roadmap items live in decision 19 (cloud restore, cloud tree
+  reorganization, cross-platform, mobile harvesting).
 
 ## 9. Repository layout
 
