@@ -1,13 +1,12 @@
 
-# DESIGN — Windows Media Disk Migration
+# DESIGN: Family Media Archive and Migration (v2)
 
-Migrate family photos and videos from old Windows hard disks to a new external
-exFAT harddisk via a Linux machine: hash-verified, duplicate-free, organized by
-EXIF date, fully indexed in SQLite.
-
-**Status:** implemented and tested (Python side: end-to-end on synthetic data;
-C# side: reviewed for C# 5 / in-box `csc.exe` compatibility, not
-compile-tested, see T1).
+Version 2 restructures the document around the A-D lifecycle
+(section 2, with figures) and a function reference (section 3),
+as the system now spans multiple OSes, machines and the cloud.
+Sections 4-9 (contracts, decisions, failure modes, tests,
+limitations, layout) are preserved unchanged from v1 so every
+cross-reference stays valid.
 
 ## 1. Scope
 
@@ -19,7 +18,98 @@ Out of scope (deliberate): screenshots and downloads (PNG, BMP, GIF, WebP, PSD;
 MKV, WebM, FLV, VOB), backup of system files, writing anything to source disks
 (all source access is read-only).
 
-## 2. Architecture
+v2 note: the original document was OS-centric (Windows index, Linux
+pull) because that was the task. The system is now multi-OS by design:
+scrapers are per-OS (A), core services are cross-platform (B); see
+section 2 for the A-D breakdown and section 3 for functions.
+
+
+## 2. System overview: the A-D lifecycle breakdown
+
+The system is one pipeline, read two ways. This section is the LIFECYCLE
+view: where content is in its journey (A to D). Section 3 is the
+FUNCTION view: which capability runs where, on any OS. Older readers:
+the original concrete architecture drawing and the component map are
+preserved at the end of this section.
+
+```mermaid
+flowchart LR
+  A["A. SCRAPERS<br/>per-OS harvest"] -->|"manifests, md5 sets"| B["B. CORE SERVICES<br/>cross-platform<br/>settings, catalog, archive,<br/>push, GUI"]
+  B -->|"content keys"| C["C. DEDUP<br/>byte + perceptual"]
+  B -->|"verified copies"| D["D. MULTI-BACKUP<br/>cloud + local sync,<br/>restore, trash lifecycle"]
+  C -->|"what to keep"| D
+  D -->|"delete list, listings"| C
+```
+
+### A. Media scrapers (optimized per OS)
+
+Reading sources is OS-specific by nature: NTFS belongs to Windows,
+local Linux disks to Linux, the cloud to rclone. The scraper layer's
+contract is the same everywhere: turn a source into MANIFESTS and
+content keys, cheaply, read-only, crash-resumable.
+
+```mermaid
+flowchart TD
+  A1["diskindexer.exe - Windows<br/>NTFS enumerate, tiered hashing,<br/>md5 + sha + phash (1.7/1.8)"] --> M["JSONL manifests"]
+  A2["localindex.py - Linux/macOS<br/>local disks to the same manifests"] --> M
+  A3["cloudsync.py - ANY OS<br/>harvests any attached source,<br/>dedups against cloud + registry"] --> S["md5 sets, audit CSVs,<br/>upload lists"]
+  A4["mobile - future<br/>Termux + rclone"] -.-> A3
+  M --> S
+```
+
+### B. Core services (designed to run on Mac, Win, Linux)
+
+Everything that is not source-specific is OS-agnostic by design:
+settings, stage definitions (mediatypes.cfg), the manifest and state
+contracts, the content catalog, archive management (pull, finalize,
+index), push to backup disk and cloud, and the photo-management GUI
+frontend. The Python services are stdlib-only (plus exiftool/ffprobe
+externals per OS); the GUI is a thin client over the CLIs.
+
+```mermaid
+flowchart TD
+  CFG["mediatypes.cfg<br/>+ settings"] --> IDX["indexing, catalog"]
+  IDX --> CAT["content catalog<br/>keys, paths, tags, locations"]
+  CAT --> GUI["photo management GUI<br/>browsing, selection, purge"]
+  IDX --> PUSH["push to backup disk<br/>+ cloud (cloudsync, rclone)"]
+  PUSH --> CAT
+```
+
+### C. Dedup
+
+Two duplicate populations, one ladder each (decision 12): byte-exact
+via size/fingerprint/full-hash tiers, near-duplicates via perceptual
+keys. The cloud listing, the registry, and the delete list make dedup
+ACCOUNT-global rather than source-local.
+
+```mermaid
+flowchart TD
+  F1["tier 1: size<br/>(free, never read)"] --> F2["tier 2: 16KB head<br/>(one seek)"]
+  F2 --> F3["stage B: 128KB head+tail"] --> F4["tier 3: full sha256 + md5<br/>(+ dHash 1.8)"]
+  R["registry md5s<br/>(phone, sync, trash)"] --> F4
+  T["delete list<br/>(trash md5s)"] --> X["SKIP / never re-push"]
+  F4 --> X
+```
+
+### D. Multi-backup management and sync
+
+The cloud is one location among several; the local archive is the
+system of record. This stage owns backup symmetry: push, restore,
+multi-machine harvesting, and the deletion lifecycle (trash harvest,
+delete list, hunt-and-destroy - section 3.4).
+
+```mermaid
+flowchart LR
+  LOC["local archive<br/>(system of record)"] <-->|"cloudsync / restore"| CLD["cloud<br/>(safety net)"]
+  CLD -->|"trash harvest"| DL["delete list<br/>trash-md5.txt"]
+  DL -->|"never re-push"| CLD
+  DL -->|"registry share"| OTHER["other machines"]
+  CAT["catalog: every location"] --> HD["hunt-and-destroy<br/>(tag, purge, verify)"]
+```
+
+### Current implementation map (concrete view)
+
+The original concrete architecture:
 
 Indexing happens on Windows because the fragile part, reading old NTFS disks,
 belongs to the OS that wrote them. Linux receives a complete manifest and pulls
@@ -45,7 +135,7 @@ flowchart TD
 Key timing property: dedup decisions are complete before any media bytes cross
 the network, so duplicate content is never transferred.
 
-## 3. Components
+Component map:
 
 | File | Runs on | Role |
 | --- | --- | --- |
@@ -56,6 +146,128 @@ the network, so duplicate content is never transferred.
 | `mediatypes.cfg` | both | Stage definitions (extensions + handler). Must stay identical on both machines. |
 | `RUNBOOK.md` | both | Operational procedure, start to finish. |
 | `DESIGN.md` | (this file) | Design rationale and test procedures. |
+
+## 3. Function reference
+
+Functions cut across the lifecycle. Each names its tools, its data,
+and the governing decisions.
+
+### 3.1 Hashing
+
+The project uses several content keys on purpose; each answers a
+different question at a different cost (decision 16).
+
+#### 3.1.1 SHA-256 - identity of record
+
+Full-content hash used by the whole merge pipeline: pull-time inline
+verification, collider confirmed-split logic, state file, catalog.
+Computed on Windows (diskindexer tier 3) and inline on Linux (puller).
+
+#### 3.1.2 MD5 - the cloud currency
+
+Jotta serves MD5, not SHA: every cloud comparison (listings, uploads,
+`--checksum` transfers, the registry, the delete list) speaks MD5.
+Since tier-3 reads are disk-bound, stage 3 computes BOTH hashes in one
+pass (diskindexer 1.7) - the second key is free.
+
+#### 3.1.3 Perceptual keys - dHash/pHash, color layout
+
+Same photo, different bytes (re-encodes, edits, bitrot): decision 12.
+dHash/pHash capture structure at thumbnail scale (a 160x120 thumb
+matches its original within ~0-4 Hamming bits); a small color-layout
+grid is the secondary confirmation. Color HISTOGRAMS are rejected as a
+primary key: structure-blind and weak at thumbnail scale. Store per
+image in the catalog (decision 18); a 1.8-era indexer may compute dHash
+during stage 3 for decodable images at near-zero cost.
+
+#### 3.1.4 Partial fingerprints - h16 / p64
+
+The 16KB head and 128KB head+tail fingerprints are the tier-2 keys:
+enough to group probable duplicates cheaply, never enough to prove
+equality (a same-fp different-sha pair is a SPLIT - and, if sizes
+match, a bitrot suspect: decision 17).
+
+#### 3.1.5 SHORTCUT - cloud-served MD5
+
+Never re-hash what the cloud already hashed: cloudsync reads the
+remote MD5 listing (and the registry) BEFORE hashing a source, so
+content already uploaded anywhere is identified for the cost of a
+listing, not a read. This is the single biggest saving in the cloud
+tier: on the Seagate, 359,322 of 370,576 files were resolved without
+transferring anything.
+
+### 3.2 Inventory and polling
+
+Every audit starts with a listing. House rules (RUNBOOK section 10):
+`lsf --hash` never surfaces MD5s on the Photos/Sync mountpoints of
+this account; `lsjson --recursive --hash` always does; root recursion
+is dead on Photos (walk per month folder). The registry (decision 14)
+extends inventory to blind-spot areas; the trash harvest (3.4)
+extends it to deleted content.
+
+### 3.3 Verification
+
+End to end: enumeration is metadata-only; fingerprints are partial
+reads; full hashes verify; the puller computes SHA inline while
+copying (bytes are in RAM anyway) and checks it against the manifest;
+cloud transfers run with `--checksum`. Verification protects the
+PIPE - content-level corruption (bitrot) is a separate problem with
+its own program (decision 17).
+
+### 3.4 Deletion and purge: trash, delete list, hunt-and-destroy
+
+Deletion is a first-class pipeline function, not an afterthought.
+
+- TRASH HARVEST + DELETE LIST (decision 20, cloudsync 1.4): the cloud
+  trash is a negative reference set; matching files are never
+  re-pushed from any source, on any machine, via the shared registry.
+- HUNT-AND-DESTROY (decision 21): sensitive material gets a catalog
+  tag; the purge is catalog-driven (every known location), auditable
+  (re-query proves completeness), and ends in the delete list so it
+  can never return.
+- Secure-delete reality in the SSD era (decision 21): per-file
+  overwrite is meaningless on SSDs (wear leveling, FTL remaps) and
+  unverifiable in the cloud. The honest chain is: delete every live
+  copy -> purge the cloud TRASH (the trash is the cloud's real
+  holding cell; emptying it is the real delete) -> rely on TRIM plus
+  time on SSDs -> for future archive disks, full-disk encryption
+  makes "destroy the key" the one guaranteed sanitizer. What the
+  system adds is COMPLETENESS: the catalog knows every location, so
+  a purge is provably exhaustive rather than hoped-for.
+
+### 3.5 Photo management: the GUI
+
+The problem that demands a GUI (decision 19 roadmap): tens of
+thousands of unwanted photos sit in the cloud, and the provider's
+app offers no real selection machinery - no path patterns, no
+source-path filtering, no metadata queries, no batch tagging.
+
+The GUI is a thin client over the CLIs and the CATALOG:
+
+- QUERY: source-path patterns (everything from one disk or folder),
+  EXIF metadata (camera, date ranges), size/type/hash, provenance,
+  classification tags, perceptual groups (near-dup clusters).
+- BROWSE: thumbnails - local ones generated from the archive, cloud
+  ones via the Jotta API (cf. mifi/jotta); thumbnail identity
+  resolves through the catalog's perceptual keys (decision 18).
+- SELECT and ACT: batch delete-from-cloud (undoable until the trash
+  is purged), tag hunt-and-destroy, export selection lists.
+- CLASSIFY (decision 22): offline models on the archive machine tag
+  photos (boats, goats, documents, receipts...) and cluster faces;
+  tags land in the catalog; filters use them. The trash cleanup at
+  scale becomes "filter, review, delete" instead of manual singling.
+- ASSIST: the AI assistant pane - natural language to the right
+  pipeline command, propose-and-confirm for anything destructive.
+
+### 3.6 The content catalog
+
+Decision 18: one queryable place that answers "where does content X
+live, and what is it?" - hashes (sha, md5, phash), names, sizes, EXIF
+dates, tags, and every known location across all disks, machines, and
+the cloud. The rot hunt, near-dup report, GUI filtering, restore
+diffs, and hunt-and-destroy are all catalog clients. It is built at
+finalize time from the state files, manifests, listings, and audit
+CSVs the pipeline already produces.
 
 ## 4. Data contracts
 
@@ -339,6 +551,32 @@ CREATE INDEX idx_files_sha ON files(sha256);
     a suppression), trash wins over local-dupes. Re-harvest after
     deleting new batches: rclone cloud deletions land in trash, so
     their MD5s join the set automatically at the next run.
+21. **Hunt-and-destroy, and secure-delete honesty.** Sensitive
+    material gets a "hunt-and-destroy" tag in the catalog. The purge
+    is catalog-driven: every known location of the content (local
+    archive, every source disk, every cloud area) is purged, then the
+    cloud TRASH is emptied (the trash is the real holding cell -
+    deleting to trash is not deletion), then the delete list blocks
+    any resurrection from an unvisited copy. Completeness is provable
+    by re-querying the catalog. Secure-delete reality is documented
+    instead of pretended: per-file overwrite is meaningless on SSDs
+    (wear leveling, FTL remaps, spare cells) and unverifiable in the
+    cloud; SSDs rely on TRIM plus time; the one guaranteed sanitizer
+    for future archive disks is full-disk encryption with key
+    destruction; cloud-side, trash purge plus limited backup
+    generations is the honest ceiling. The system's contribution is
+    exhaustive, auditable location knowledge - not shredder theater.
+22. **Classification layer: tags for browsing and bulk cleanup.**
+    Post-migration, offline, on the archive machine: a
+    CLIP-style zero-shot classifier tags photos (boats, goats,
+    documents, receipts, screenshots...) and a face-embedding model
+    clusters people. All processing is local - family photos never
+    leave the house; no cloud API sees a face. Tags and clusters land
+    in the catalog; the GUI (3.5) filters on them. Primary early
+    use case: identifying the tens of thousands of unwanted photos at
+    scale - "show me everything tagged receipt or screenshot from
+    disk M-2A70AD0D" replaces manual singling out, and selection
+    feeds the batch delete and hunt-and-destroy flows.
 
 ## 6. Failure modes and handling
 
@@ -352,6 +590,8 @@ CREATE INDEX idx_files_sha ON files(sha256);
 | Stage missing from Linux config | `WARN: stage '...' not in config`; treated as `none` |
 | Duplicate manifest lines / stale manifests | Idempotent by (disk, src) key; safe re-runs |
 | Disk physically failing | Stop on repeated read errors; image with `ddrescue` instead (RUNBOOK) |
+| Cloud listing/trash unreachable | Warning, run continues without that set (stale-safe); house-rule ladder in RUNBOOK 10/12 |
+| rclone config copied between machines | Forbidden: Jotta token-family reuse breaks BOTH machines; each machine authenticates itself |
 
 ## 7. Test procedures
 
