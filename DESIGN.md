@@ -571,6 +571,29 @@ CREATE INDEX idx_files_sha ON files(sha256);
       phone with a card reader could run cloudsync directly against
       the registry; iOS needs the Files/Shortcuts route. Exploration
       item, low priority while desktops work.
+27. **The workspace: one portable folder, everything derived (GUI 3.0).**
+    The v1/v2 GUI exposed the system's plumbing (a form of paths per
+    tool) instead of the user's mental model. The fix is a WORKSPACE:
+    one folder holding everything by convention - manifests/, state/,
+    index/, reports/, config/ (+ optional software/ and archive/) and
+    a workspace.json that carries the few external facts (archive
+    location, rclone remote, registry, trash). Every path the
+    pipeline needs is DERIVED from the workspace root; nothing is
+    configured twice. Setup is one action (Create in the GUI, or
+    `mediaarchiver-gui.py --init <folder>` from the shell). The
+    GUI's main screen is now the five-step PIPELINE - scan disks ->
+    dedup+harvest -> copy to archive -> finalize -> cloud backup -
+    with status chips inferred from workspace state, and only
+    genuinely variable inputs visible (disk root, label, source
+    root, cloud subpath). Platform ambiguity is gone: the scanner is
+    chosen automatically (diskindexer.exe on Windows, localindex.py
+    on Linux/macOS, which hashes and dedups inline - resolve is
+    Windows-only and says so honestly). Settings that travel live
+    in workspace.json INSIDE the collection; the workspace is the
+    portable unit (on a backup disk, moving machines carries
+    everything); "make self-contained" copies the repo in. The
+    scattered /srv-style layouts are deprecated in favor of one
+    root (runbook section 14 documents the layout and init).
     - GUI layer (Asgeir's addition, Dec 27; v1 BUILT Dec 27:
       gui/mediaarchiver-gui.py): a graphical front end
       over the CLIs - path selection, variable setting, one-click

@@ -534,6 +534,34 @@ Cautions:
   on the SAME machine (like jottaphone next to jotta) are fine.
 - Nothing here disturbs the phone: its backup keeps running untouched.
 
+## 14. The workspace: one folder, one setup (GUI 3.0+)
+
+Everything the project produces lives in ONE workspace folder, so
+nothing is configured twice and a backup disk carries it all:
+
+```
+<workspace>/            e.g. on the big backup disk or any machine
+  workspace.json        archive location, rclone remote, registry
+  config/mediatypes.cfg
+  manifests/            all scans
+  state/copied.jsonl    pull state
+  index/index.db        the catalog (finalize)
+  reports/              cloudsync lists + audits
+  software/             (optional, "make self-contained")
+  archive/              media archive (or an external path in workspace.json)
+```
+
+Setup, one action: Create workspace in the GUI, or from the shell:
+
+```bash
+python3 gui/mediaarchiver-gui.py --init /path/to/workspace
+```
+
+The GUI's Pipeline tab then follows the five steps with status
+chips; every path derives from the workspace root. Earlier
+scattered layouts (/srv/manifests, /srv/state, ...) are
+deprecated - keep one root per collection.
+
 ## 13. The GUI (gui/mediaarchiver-gui.py, loopback-only web client)
 
 Shell scripting is not human friendly; the GUI is a thin client over

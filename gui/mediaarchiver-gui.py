@@ -36,7 +36,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.0 (2026-12-28)"
+VERSION = "3.0 (2026-12-28)"
 DEFAULT_PORT = 8765
 STATE_FILE = os.path.join(os.path.expanduser("~"), ".mediaarchiver-gui.json")
 
@@ -89,6 +89,118 @@ def apply_defaults():
             changed = True
     if changed:
         save_saved(SAVED)
+
+DEFAULT_CFG_TEXT = ("; mediatypes.cfg - mediaarchiver workspace default\n"
+    "; tool = exif | video | none; extensions: space-separated, no leading dot.\n\n"
+    "[photos]\ntool = exif\nextensions = jpg jpeg heic heif arw\n\n"
+    "[clips]\ntool = video\nextensions = mov avi mp4 m4v mpg mpeg mts m2ts 3gp wmv dv mod tod\n\n"
+    ";[archives]\n;tool = none\n;extensions = zip rar 7z\n")
+
+def ws_path():
+    return SAVED.get("workspace", "")
+
+def ws_load():
+    if not ws_path():
+        return {}
+    p = os.path.join(ws_path(), "workspace.json")
+    if os.path.isfile(p):
+        try:
+            with open(p, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+    return {}
+
+def ws_derived():
+    w = ws_path()
+    if not w:
+        return {}
+    cfg = ws_load()
+    return {
+        "root": w,
+        "manifests": os.path.join(w, "manifests"),
+        "state": os.path.join(w, "state", "copied.jsonl"),
+        "db": os.path.join(w, "index", "index.db"),
+        "cfg": os.path.join(w, "config", "mediatypes.cfg"),
+        "reports": os.path.join(w, "reports"),
+        "archive": cfg.get("archive") or os.path.join(w, "archive"),
+        "remote": cfg.get("remote", ""),
+        "md5_remote": cfg.get("md5_remote", ""),
+        "trash_remote": cfg.get("trash_remote", ""),
+    }
+
+def ws_status():
+    d = ws_derived()
+    if not d:
+        return None
+    man_files = resume_files = 0
+    labels = []
+    if os.path.isdir(d["manifests"]):
+        for fn in os.listdir(d["manifests"]):
+            if fn.startswith("manifest-") and fn.endswith(".jsonl"):
+                man_files += 1
+                lab = fn[len("manifest-"):-len("-photos.jsonl")] if fn.endswith("-photos.jsonl") else None
+                if lab:
+                    labels.append(lab)
+            elif fn.startswith("resume-"):
+                resume_files += 1
+    state_rows = 0
+    try:
+        if os.path.isfile(d["state"]):
+            with open(d["state"], encoding="utf-8") as f:
+                state_rows = sum(1 for line in f if line.strip())
+    except Exception:
+        pass
+    reports_ok = False
+    try:
+        if os.path.isdir(d["reports"]):
+            reports_ok = any(fn.startswith("upload-") for fn in os.listdir(d["reports"]))
+    except Exception:
+        pass
+    steps = {
+        "scan": man_files > 0,
+        "resolve": resume_files > 0,
+        "pull": state_rows > 0,
+        "finalize": os.path.isfile(d["db"]),
+        "cloud": reports_ok,
+    }
+    return {"derived": d, "steps": steps, "manifest_files": man_files,
+            "state_rows": state_rows, "labels": sorted(set(labels))}
+
+def ws_create(path, archive=None, remote=""):
+    for sub in ("manifests", "state", "index", "reports", "config"):
+        os.makedirs(os.path.join(path, sub), exist_ok=True)
+    cfgp = os.path.join(path, "config", "mediatypes.cfg")
+    if not os.path.isfile(cfgp):
+        src = SAVED.get("cfg", "")
+        content = ""
+        if src and os.path.isfile(src):
+            try:
+                with open(src, encoding="utf-8") as f:
+                    content = f.read()
+            except Exception:
+                content = ""
+        if not content.strip():
+            content = DEFAULT_CFG_TEXT
+        with open(cfgp, "w", encoding="utf-8") as f:
+            f.write(content)
+    ws = {"version": 1, "archive": archive or os.path.join(path, "archive"),
+          "remote": remote or "jotta:MediaArchive"}
+    with open(os.path.join(path, "workspace.json"), "w", encoding="utf-8") as f:
+        json.dump(ws, f, indent=1)
+    return ws
+
+def ws_open(path):
+    SAVED["workspace"] = path
+    rec = SAVED.get("recent_workspaces", [])
+    if path in rec:
+        rec.remove(path)
+    rec.insert(0, path)
+    SAVED["recent_workspaces"] = rec[:5]
+    d = ws_derived()
+    if d:
+        SAVED["cfg"] = d["cfg"]      # the visual editor edits the WORKSPACE config
+    save_saved(SAVED)
 
 def load_saved():
     try:
@@ -185,6 +297,18 @@ def do_package(dest):
     import shutil
     here = os.path.dirname(os.path.abspath(__file__))
     repo = os.path.normpath(os.path.join(here, ".."))
+    if dest == ws_path():
+        # self-containment: the workspace becomes the portable bundle
+        soft = os.path.join(dest, "software")
+        if os.path.isdir(soft):
+            shutil.rmtree(soft)
+        run_lines("copying the repo -> workspace software/ ...")
+        shutil.copytree(repo, soft, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"))
+        with open(os.path.join(dest, "README.txt"), "w", encoding="utf-8") as f:
+            f.write(PACKAGE_README)
+        run_lines("README.txt written")
+        run_lines("WORKSPACE IS SELF-CONTAINED -> " + dest)
+        return
     base = os.path.join(dest, "mediaarchiver")
     os.makedirs(base, exist_ok=True)
     soft = os.path.join(base, "software")
@@ -244,18 +368,19 @@ def start_run(cmd, cwd):
 # ---------------------------------------------------- command assembly --
 
 def build_cmd(tool, a):
-    """Server-side assembly from whitelisted tools. Never trust client strings."""
+    """Server-side assembly from whitelisted tools. Never trust client strings.
+    Workspace conventions fill every gap: nothing is configured twice."""
     s = SAVED
+    d = ws_derived()
     di = s.get("diskindexer", "diskindexer.exe")
     dp = s.get("diskpuller", "diskpuller.py")
     cs = s.get("cloudsync", "cloudsync.py")
     if tool == "scan":
         if sys.platform == "win32":
-            c = [di, a.get("root", ""), a.get("outdir", "")]
+            c = [di, a.get("root", ""), a.get("outdir", "") or (d and d["manifests"] or "")]
             if a.get("label"):
                 c.append(a["label"])
-            if a.get("cfg"):
-                c.append(a["cfg"])
+            c.append(a.get("cfg", "") or (d and d["cfg"] or ""))
             return c, a.get("outdir")
         # Linux/macOS: localindex.py is the scanner (decision 23)
         li = s.get("localindex", "localindex.py")
@@ -264,44 +389,50 @@ def build_cmd(tool, a):
         except Exception:
             threads = 2
         c = [sys.executable, li, "--root", a.get("root", ""),
-             "--out", a.get("outdir", ""), "--threads", str(threads)]
+             "--out", a.get("outdir", "") or (d and d["manifests"] or ""),
+             "--threads", str(threads)]
         if a.get("label"):
             c += ["--label", a["label"]]
-        if a.get("state"):
-            c += ["--state", a["state"]]
-        if a.get("cfg"):
-            c += ["--cfg", a["cfg"]]
+        c += ["--state", a.get("state", "") or (d and d["state"] or "")]
+        c += ["--cfg", a.get("cfg", "") or (d and d["cfg"] or "")]
         if a.get("duplicates"):
             c += ["--duplicates", a["duplicates"]]
         return c, a.get("outdir")
     if tool == "resolve":
-        c = [di, "--resolve", a.get("manifests", "")]
+        if sys.platform != "win32":
+            raise ValueError("resolve is the Windows diskindexer's global pass; on this "
+                             "machine each disk is scanned with localindex, which hashes "
+                             "and dedups inline - no separate resolve step is needed")
+        c = [di, "--resolve", a.get("manifests", "") or (d and d["manifests"] or "")]
         if a.get("no_confirm"):
             c.append("--no-confirm")
         return c, None
     if tool == "pull":
-        c = [sys.executable, dp, "pull", "--manifest", a.get("manifest_glob", ""),
-             "--src-root", a.get("src_root", ""), "--dest", a.get("dest", ""),
-             "--state", a.get("state", "")]
+        c = [sys.executable, dp, "pull", "--manifest", a.get("manifest_glob", "") or "manifest-*.jsonl",
+             "--src-root", a.get("src_root", ""), "--dest", a.get("dest", "") or (d and d["archive"] or ""),
+             "--state", a.get("state", "") or (d and d["state"] or "")]
         if a.get("allow_unconfirmed"):
             c.append("--allow-unconfirmed")
         return c, None
     if tool == "finalize":
-        return [sys.executable, dp, "finalize", "--dest", a.get("dest", ""),
-                "--state", a.get("state", ""), "--db", a.get("db", ""),
-                "--cfg", a.get("cfg", "mediatypes.cfg")], None
+        return [sys.executable, dp, "finalize", "--dest", a.get("dest", "") or (d and d["archive"] or ""),
+                "--state", a.get("state", "") or (d and d["state"] or ""),
+                "--db", a.get("db", "") or (d and d["db"] or ""),
+                "--cfg", a.get("cfg", "") or (d and d["cfg"] or "mediatypes.cfg")], None
     if tool == "cloudsync":
         try:
             threads = max(1, min(16, int(a.get("threads", 4))))
         except Exception:
             threads = 4
-        c = [sys.executable, cs, "--remote", a.get("remote", ""),
-             "--source", a.get("source", ""), "--out", a.get("out", ""),
-             "--cfg", a.get("cfg", "mediatypes.cfg"), "--threads", str(threads)]
-        if a.get("md5_remote"):
-            c += ["--md5-remote", a["md5_remote"]]
-        if a.get("trash_remote"):
-            c += ["--trash-remote", a["trash_remote"]]
+        c = [sys.executable, cs, "--remote", a.get("remote", "") or (d and d["remote"] or ""),
+             "--source", a.get("source", ""), "--out", a.get("out", "") or (d and d["reports"] or ""),
+             "--cfg", a.get("cfg", "") or (d and d["cfg"] or "mediatypes.cfg"), "--threads", str(threads)]
+        mr = a.get("md5_remote", "") or (d and d["md5_remote"] or "")
+        if mr:
+            c += ["--md5-remote", mr]
+        tr = a.get("trash_remote", "") or (d and d["trash_remote"] or "")
+        if tr:
+            c += ["--trash-remote", tr]
         if a.get("md5_file"):
             c += ["--md5-file", a["md5_file"]]
         if a.get("dedup_remote"):
@@ -533,6 +664,13 @@ class Handler(BaseHTTPRequestHandler):
                 with open(cfgp, encoding="utf-8") as f:
                     self.reply(200, json.dumps({"path": cfgp, "content": f.read()}))
             return
+        if u.path == "/api/workspace":
+            st = ws_status()
+            self.reply(200, json.dumps({
+                "workspace": ws_path(),
+                "recent": SAVED.get("recent_workspaces", []),
+                "status": st}))
+            return
         if u.path == "/api/remotes":
             rc = SAVED.get("rclone", "rclone")
             try:
@@ -607,6 +745,41 @@ class Handler(BaseHTTPRequestHandler):
             with open(cfgp, "w", encoding="utf-8") as f:
                 f.write(content)
             self.reply(200, json.dumps({"ok": True, "bak": bak}))
+            return
+        if u.path == "/api/workspace":
+            action = body.get("action", "open")
+            if action == "save":
+                if not ws_path():
+                    self.reply(400, json.dumps({"error": "open a workspace first"}))
+                    return
+                ws = ws_load()
+                ws["archive"] = body.get("archive", "") or ws.get("archive", "")
+                ws["remote"] = body.get("remote", "") or ws.get("remote", "")
+                ws["md5_remote"] = body.get("md5_remote", "")
+                ws["trash_remote"] = body.get("trash_remote", "")
+                with open(os.path.join(ws_path(), "workspace.json"), "w", encoding="utf-8") as f:
+                    json.dump(ws, f, indent=1)
+                self.reply(200, json.dumps({"ok": True, "status": ws_status()}))
+                return
+            path = (body.get("path") or "").strip()
+            if not path:
+                self.reply(400, json.dumps({"error": "choose a workspace folder first"}))
+                return
+            if action == "create":
+                if os.path.exists(path) and os.listdir(path):
+                    self.reply(400, json.dumps({"error": path + " is not empty (open it, or pick an empty folder)"}))
+                    return
+                try:
+                    os.makedirs(path, exist_ok=True)
+                    ws_create(path, body.get("archive", ""), body.get("remote", ""))
+                except Exception as e:
+                    self.reply(400, json.dumps({"error": str(e)}))
+                    return
+            elif not os.path.isfile(os.path.join(path, "workspace.json")):
+                self.reply(400, json.dumps({"error": "not a workspace (no workspace.json): use Create"}))
+                return
+            ws_open(path)
+            self.reply(200, json.dumps({"ok": True, "workspace": path, "status": ws_status()}))
             return
         if u.path == "/api/run":
             if RUN.running:
@@ -795,18 +968,18 @@ class Handler(BaseHTTPRequestHandler):
 
 PAGE = r"""<!doctype html>
 <html><head><meta charset="utf-8">
-<title>mediaarchiver GUI</title>
+<title>mediaarchiver</title>
 <style>
 :root{--bg:#14161a;--panel:#1d2026;--line:#2a2e36;--tx:#d7dae0;--dim:#8a8f99;--acc:#4da3ff;--ok:#39c26d;--warn:#e0b34d;--err:#ff8f8f}
 *{box-sizing:border-box}
 body{margin:0;font:14px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--tx)}
-header{display:flex;gap:14px;align-items:center;padding:10px 18px;background:var(--panel);border-bottom:1px solid var(--line)}
-header h1{font-size:15px;margin:0;color:var(--acc)}
+header{display:flex;gap:12px;align-items:center;padding:10px 18px;background:var(--panel);border-bottom:1px solid var(--line)}
+header h1{font-size:15px;margin:0;color:var(--acc);cursor:pointer}
 header .v{color:var(--dim);font-size:12px}
 nav{display:flex;gap:4px;padding:8px 18px 0}
 nav button{background:none;border:1px solid var(--line);border-bottom:none;color:var(--dim);padding:7px 16px;border-radius:8px 8px 0 0;cursor:pointer;font-size:13px}
 nav button.on{color:var(--tx);background:var(--panel);border-color:var(--line)}
-main{padding:16px 18px}
+main{padding:16px 18px;max-width:1200px}
 .hidden{display:none}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px}
 .hint{font-size:12px;color:var(--dim);margin:2px 0 8px}
@@ -819,13 +992,18 @@ button.pick{flex:none;width:26px;height:26px;background:#262b33;color:var(--tx);
 .row>div{flex:1;min-width:220px}
 button.act{background:var(--acc);color:#08121d;border:none;border-radius:6px;padding:8px 18px;font-size:14px;cursor:pointer;margin-top:12px;font-weight:600}
 button.small{background:#262b33;color:var(--tx);border:1px solid var(--line);border-radius:6px;padding:5px 10px;font-size:12px;cursor:pointer;margin-top:10px;margin-right:6px}
-#out{background:#0b0d10;border:1px solid var(--line);border-radius:8px;padding:10px;font:12px/1.4 ui-monospace,monospace;white-space:pre-wrap;max-height:340px;overflow-y:auto;color:#b9e3c9}
+.step{display:flex;gap:14px;align-items:flex-start}
+.stepnum{flex:none;width:34px;height:34px;border-radius:50%;background:#101216;border:1px solid var(--acc);color:var(--acc);font-weight:700;display:flex;align-items:center;justify-content:center;margin-top:4px}
+.chip{display:inline-block;border-radius:10px;padding:1px 10px;font-size:11px;margin-left:8px;vertical-align:middle}
+.chip.ok{background:#12351f;color:var(--ok)}
+.chip.no{background:#22262e;color:var(--dim)}
+#out{background:#0b0d10;border:1px solid var(--line);border-radius:8px;padding:10px;font:12px/1.4 ui-monospace,monospace;white-space:pre-wrap;max-height:300px;overflow-y:auto;color:#b9e3c9}
 #out.err{color:var(--err)}
 table{width:100%;border-collapse:collapse;font-size:12px}
 th{position:sticky;top:0;background:var(--panel);text-align:left;color:var(--dim);font-weight:500;padding:6px 8px;border-bottom:1px solid var(--line)}
 td{padding:5px 8px;border-bottom:1px solid #22262e;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 tr:hover td{background:#20242c;cursor:pointer}
-.dim{color:var(--dim)}.ok{color:var(--ok)}.warn{color:var(--warn)}
+.dim{color:var(--dim)}
 #modal{position:fixed;inset:0;background:rgba(0,0,0,.8);display:none;align-items:center;justify-content:center;z-index:9}
 #modal img,#modal video{max-width:94vw;max-height:90vh;border-radius:8px}
 #picker{position:fixed;inset:0;background:rgba(0,0,0,.8);display:none;align-items:center;justify-content:center;z-index:8}
@@ -853,77 +1031,79 @@ tr:hover td{background:#20242c;cursor:pointer}
 .cfgcol .addrow input{flex:1;min-width:0;margin:0;text-transform:lowercase}
 #cfgprev{background:#0b0d10;border:1px solid var(--line);border-radius:8px;padding:10px;font:12px/1.4 ui-monospace,monospace;white-space:pre-wrap;max-height:220px;overflow-y:auto;margin-top:10px}
 h3{font-size:13px;color:var(--dim);font-weight:500;margin:0 0 6px;text-transform:uppercase;letter-spacing:.05em}
+.big{font-size:16px;color:var(--tx);margin:0 0 10px}
 </style></head><body>
-<header><h1>mediaarchiver GUI</h1><span class="v" id="ver"></span><span class="v" id="plat"></span>
+<header><h1 onclick="showStart()">mediaarchiver</h1><span class="v" id="ver"></span><span class="v" id="wsname"></span><span class="v" id="plat"></span>
 <a href="https://github.com/Asgeirs-com/Windows-media-archiver" target="_blank" style="margin-left:auto;color:var(--acc);font-size:12px;text-decoration:none">repo on GitHub</a></header>
-<nav><button id="tab-run" class="on">Run</button><button id="tab-browse">Browse</button><button id="tab-assist">Assist</button><button id="tab-settings">Settings</button><button id="tab-help">Help</button></nav>
+<nav><button id="tab-pipeline" class="on">Pipeline</button><button id="tab-browse">Browse</button><button id="tab-assist">Assist</button><button id="tab-settings">Settings</button><button id="tab-help">Help</button></nav>
 <main>
 
-<section id="sec-run">
- <div class="panel"><h3>Scan a disk (enumerate, metadata only)</h3>
-  <div class="hint">Metadata only - no file is read. On Windows this runs diskindexer.exe; on Linux/macOS it runs localindex.py (the same scanner for non-NTFS disks, runbook section 7). Resolve later, with all disks attached.</div>
+<section id="sec-pipeline">
+ <div class="panel" id="startcard">
+  <h3>Start</h3>
+  <p class="big">One folder holds everything: your media inventory, dedup state, index, reports and settings. Create it once - on this machine or on the big backup disk - and the whole pipeline follows.</p>
   <div class="row">
-  <div><label>Disk root (or mounted disk path)</label><input id="s-root" class="path"></div>
-  <div><label>Manifests out dir</label><input id="s-out" class="path"></div>
-  <div><label>Label (disk identity, e.g. D-4A1B2C3D)</label><input id="s-label"></div>
-  <div><label>Config (optional)</label><input id="s-cfg"></div>
-  <div><label>State file (localindex, dedups vs archive)</label><input id="s-state" class="path"></div>
-  <div><label>Duplicates csv (localindex)</label><input id="s-dup" class="path"></div>
-  <div><label>Threads (localindex)</label><input id="s-th" value="2" style="max-width:80px"></div>
- </div><button class="act" onclick="run('scan',{root:v('s-root'),outdir:v('s-out'),label:v('s-label'),cfg:v('s-cfg'),state:v('s-state'),duplicates:v('s-dup'),threads:v('s-th')})">Run scan</button></div>
-
- <div class="panel"><h3>Resolve (global dedup + gold harvest)</h3>
-  <div class="hint">ALL disks must be attached. Full stage 3 = the gold harvest (sha + md5 + dHash + EXIF) and the rot hunt; --no-confirm skips it (runbook section 4).</div>
-  <div class="row"><div><label>Manifests dir</label><input id="r-dir" class="path"></div></div>
-  <label style="margin-top:14px"><input type="checkbox" id="r-nc"> --no-confirm (skip stage 3)</label>
- <button class="act" onclick="run('resolve',{manifests:v('r-dir'),no_confirm:el('r-nc').checked})">Run resolve</button></div>
-
- <div class="panel"><h3>Pull (verified copy to archive)</h3>
-  <div class="hint">Dedup-aware, hash-verified copy from the manifests' sources to the archive. Sources are read-only (runbook section 1).</div>
-  <div class="row">
-  <div><label>Manifest glob</label><input id="pl-glob" value="manifest-*.jsonl"></div>
-  <div><label>Source root</label><input id="pl-src" class="path"></div>
-  <div><label>Destination</label><input id="pl-dst" class="path"></div>
-  <div><label>State file</label><input id="pl-state" value="state/copied.jsonl" class="path"></div>
- </div><label><input type="checkbox" id="pl-au"> --allow-unconfirmed (understood risk)</label>
- <button class="act" onclick="run('pull',{manifest_glob:v('pl-glob'),src_root:v('pl-src'),dest:v('pl-dst'),state:v('pl-state'),allow_unconfirmed:el('pl-au').checked})">Run pull</button></div>
-
- <div class="panel"><h3>Finalize (metadata + index.db)</h3>
-  <div class="hint">Runs exiftool/ffprobe over the archive, reorganizes by EXIF date, builds the SQLite index (runbook section 6).</div>
-  <div class="row">
-  <div><label>Destination</label><input id="f-dst" class="path"></div>
-  <div><label>State file</label><input id="f-state" class="path"></div>
-  <div><label>DB</label><input id="f-db" value="index.db" class="path"></div>
-  <div><label>Config</label><input id="f-cfg" value="mediatypes.cfg" class="path"></div>
- </div><button class="act" onclick="run('finalize',{dest:v('f-dst'),state:v('f-state'),db:v('f-db'),cfg:v('f-cfg')})">Run finalize</button></div>
-
- <div class="panel"><h3>cloudsync (dedup upload prep)</h3>
-  <div class="hint">Prepares a deduplicated upload list; rclone does the verified transfer. Each machine authenticates rclone itself - never copy rclone.conf (runbook section 11). Add --trash-remote to honor the delete list (section 12).</div>
-  <div class="row">
-  <div><label>Remote</label><input id="c-remote" list="remotes" value="jotta:MediaArchive"></div>
-  <div><label>Source (path:cloud-subpath)</label><input id="c-source" class="path"></div>
-  <div><label>Out dir</label><input id="c-out" class="path"></div>
-  <div><label>Config</label><input id="c-cfg" value="mediatypes.cfg"></div>
-  <div><label>MD5 registry (--md5-remote)</label><input id="c-md5r" list="remotes" value="jotta:MediaArchive/.md5-registry"></div>
-  <div><label>Trash (--trash-remote)</label><input id="c-trash" list="remotes"></div>
-  <div><label>Local MD5 set (--md5-file, optional)</label><input id="c-md5f" class="path"></div>
-  <div><label>Dedup vs other remote (--dedup-remote, optional)</label><input id="c-dedup" list="remotes"></div>
-  <div><label>Threads</label><input id="c-th" value="4" style="max-width:80px"></div>
+   <div><label>New workspace folder (empty)</label><input id="ws-new" class="path"></div>
+   <div><label>Media archive folder (the big disk; default: inside the workspace)</label><input id="ws-archive" class="path"></div>
+   <div><label>rclone remote (cloud)</label><input id="ws-remote" value="jotta:MediaArchive"></div>
+  </div>
+  <button class="act" onclick="createWS()">Create workspace</button>
+  <div id="recents"></div>
+  <div class="hint">Already have one? Open it below, or run: python3 mediaarchiver-gui.py --init /path/to/folder</div>
  </div>
- <datalist id="remotes"></datalist>
- <button class="small" onclick="refreshRemotes()">Refresh rclone remotes</button>
- <button class="act" onclick="run('cloudsync',{remote:v('c-remote'),source:v('c-source'),out:v('c-out'),cfg:v('c-cfg'),md5_remote:v('c-md5r'),trash_remote:v('c-trash'),md5_file:v('c-md5f'),dedup_remote:v('c-dedup'),threads:v('c-th')})">Run cloudsync</button></div>
+
+ <div id="pipe" class="hidden">
+ <div class="panel"><div class="step"><div class="stepnum">1</div><div style="flex:1">
+  <h3>Scan disks <span class="chip no" id="chip-scan">not yet</span></h3>
+  <div class="hint">Point at a disk (any OS - the right scanner is picked automatically: diskindexer.exe on Windows, localindex.py on Linux/macOS). Metadata only, nothing is read or copied yet. Repeat for each disk.</div>
+  <div class="row">
+   <div><label>Disk root</label><input id="st1-root" class="path"></div>
+   <div><label>Label (optional)</label><input id="st1-label"></div>
+  </div>
+  <button class="act" onclick="run('scan',{root:v('st1-root'),label:v('st1-label')})">Scan this disk</button>
+  <div class="hint" id="scanned-list"></div>
+ </div></div></div>
+
+ <div class="panel"><div class="step"><div class="stepnum">2</div><div style="flex:1">
+  <h3>Deduplicate + harvest <span class="chip no" id="chip-resolve">not yet</span></h3>
+  <div class="hint">With ALL disks attached: groups duplicates globally, confirms them with full hashes, hunts bitrot, and harvests dHash + EXIF capture dates. One button - everything else is derived.</div>
+  <label><input type="checkbox" id="st2-nc"> quick mode: --no-confirm (skip the full-hash pass)</label>
+  <button class="act" onclick="run('resolve',{no_confirm:el('st2-nc').checked})">Deduplicate</button>
+ </div></div></div>
+
+ <div class="panel"><div class="step"><div class="stepnum">3</div><div style="flex:1">
+  <h3>Copy to the local archive <span class="chip no" id="chip-pull">not yet</span></h3>
+  <div class="hint">Hash-verified, dedup-aware copy of the winners to the archive folder (change it in Settings). Sources are only ever read.</div>
+  <div class="row"><div><label>Source root (the disks' parent / share root)</label><input id="st3-src" class="path"></div></div>
+  <label><input type="checkbox" id="st3-au"> --allow-unconfirmed (understood risk)</label>
+  <button class="act" onclick="run('pull',{src_root:v('st3-src'),allow_unconfirmed:el('st3-au').checked})">Copy to archive</button>
+ </div></div></div>
+
+ <div class="panel"><div class="step"><div class="stepnum">4</div><div style="flex:1">
+  <h3>Finalize <span class="chip no" id="chip-finalize">not yet</span></h3>
+  <div class="hint">EXIF-dates the archive tree, extracts metadata, builds the index database. Needs exiftool/ffprobe installed.</div>
+  <button class="act" onclick="run('finalize',{})">Finalize</button>
+ </div></div></div>
+
+ <div class="panel"><div class="step"><div class="stepnum">5</div><div style="flex:1">
+  <h3>Cloud backup <span class="chip no" id="chip-cloud">not yet</span></h3>
+  <div class="hint">Prepares a deduplicated upload of a folder to the workspace's rclone remote, honoring the MD5 registry and the delete list. It prints the exact rclone command in the output below - review and run it when ready (needs rclone configured on THIS machine, runbook section 11).</div>
+  <div class="row">
+   <div><label>Folder to back up</label><input id="st5-src" class="path"></div>
+   <div><label>Cloud subpath</label><input id="st5-sub"></div>
+  </div>
+  <button class="act" onclick="run('cloudsync',{source:v('st5-src')+':'+v('st5-sub')})">Prepare upload</button>
+ </div></div></div>
 
  <div class="panel"><h3>Output</h3><div id="out">idle</div></div>
+ </div>
 </section>
 
 <section id="sec-browse" class="hidden">
  <div class="panel"><h3>Browse the manifests</h3>
-  <div class="hint">The manifests are the inventory written by scan/resolve: one record per media file, with hashes and (after the 1.8 harvest) capture date, camera and metadata census. Pick the manifests dir, load the disks, then filter.
-  Filters: <b>sha</b> = content-confirmed; <b>exif</b> = has a capture date; <b>no-exif</b> = scanned with NO capture date (a non-family SUSPECT signal - downloads, screenshots, re-encodes; never a verdict: scans and editors strip EXIF too); <b>phash</b> = perceptual key computed; <b>xmp</b> = deliberately edited/curated (a KEEP signal).
-  Click a photo row to preview it from its source disk - the disk must be attached on THIS machine.</div>
+  <div class="hint">The manifests are the inventory written by scan/dedup: one record per media file, with hashes, capture date, camera and metadata census. Filters: <b>sha</b> = content-confirmed; <b>exif</b> = has a capture date; <b>no-exif</b> = NO capture date (non-family SUSPECT signal - never a verdict); <b>phash</b> = perceptual key; <b>xmp</b> = deliberately edited (KEEP signal). Click a photo row to preview it - the source disk must be attached here.</div>
   <div class="row">
-  <div><label>Manifests dir</label><input id="b-dir" class="path"></div>
+  <div><label>Manifests dir (defaults to the workspace)</label><input id="b-dir" class="path"></div>
  </div><button class="small" onclick="loadManifests()">Load disks</button>
  <div id="disks" style="margin-top:10px"></div></div>
  <div class="panel"><div class="row">
@@ -946,38 +1126,38 @@ h3{font-size:13px;color:var(--dim);font-weight:500;margin:0 0 6px;text-transform
  <div class="panel"><h3>AI assistant (it proposes; you confirm and press Run)</h3>
  <div class="row"><div><label>What do you want to do?</label><input id="a-q" placeholder="e.g. prepare a cloudsync run for the Seagate inbox"></div></div>
  <button class="small" onclick="askAssist()">Ask</button>
- <div id="assistOut" class="dim">With MISTRAL_API_KEY set, I propose the exact pipeline invocation for you to review; without it, I show local help. Type a question and press Ask.</div>
+ <div id="assistOut" class="dim">With MISTRAL_API_KEY set, I propose the exact pipeline step for you to review; without it, I show local help. Type a question and press Ask.</div>
  <div id="proposal"></div></div>
 </section>
 
 <section id="sec-settings" class="hidden">
- <div class="panel"><h3>Tool paths (auto-detected from the repo layout, saved locally)</h3>
-  <div class="hint">diskindexer.exe is Windows-only (NTFS); on Linux/macOS the scan button uses localindex.py instead (decision 23). The rclone binary path is passed to cloudsync via --rclone.</div>
+ <div class="panel"><h3>Workspace</h3>
+  <div class="hint">These live in workspace.json INSIDE the workspace - copy the folder to another machine and everything travels with it.</div>
+  <div class="row">
+  <div><label>Workspace folder</label><input id="w-path" disabled></div>
+  <div><label>Media archive folder (big disk)</label><input id="w-archive" class="path"></div>
+  <div><label>rclone remote</label><input id="w-remote"></div>
+  <div><label>MD5 registry path</label><input id="w-md5r"></div>
+  <div><label>Trash remote (delete list)</label><input id="w-trash"></div>
+ </div>
+ <button class="small" onclick="saveWS()">Save workspace settings</button>
+ <button class="small" onclick="showStart()">Switch / create workspace</button>
+ <button class="small" onclick="run('package',{dest:curWs})">Make self-contained (copy software in)</button></div>
+
+ <div class="panel"><h3>Scanner &amp; tools (auto-detected)</h3>
+  <div class="hint" id="scan-note">The scanner is chosen automatically: diskindexer.exe on Windows (NTFS), localindex.py here. Edit only for exotic setups.</div>
   <div class="row">
   <div><label>diskindexer.exe (Windows)</label><input id="p-di" class="path"></div>
   <div><label>localindex.py (Linux/macOS)</label><input id="p-li" class="path"></div>
   <div><label>diskpuller.py</label><input id="p-dp" class="path"></div>
   <div><label>cloudsync.py</label><input id="p-cs" class="path"></div>
   <div><label>rclone binary</label><input id="p-rc" class="path"></div>
-  <div><label>Config file (checksum below)</label><input id="p-cfgv" class="path"></div>
- </div><button class="small" onclick="savePaths()">Save paths</button>
+ </div><button class="small" onclick="savePaths()">Save tool paths</button>
  <button class="small" onclick="refreshRemotes()">Check rclone remotes (auth test)</button>
  <span id="cfgsha" class="dim"></span></div>
 
- <div class="panel"><h3>Result data (used by packaging)</h3><div class="row">
-  <div><label>Manifests dir</label><input id="set-manifests" class="path"></div>
-  <div><label>State file (copied.jsonl)</label><input id="set-state" class="path"></div>
-  <div><label>Index db (index.db)</label><input id="set-db" class="path"></div>
- </div><button class="small" onclick="saveDataPaths()">Save data paths</button></div>
-
- <div class="panel"><h3>Package to a backup disk</h3>
-  <p class="hint">Copies software (the whole repo, docs included), manifests, state and index into one folder, so a disk moved between computers carries everything needed to continue. A README explains the restore.</p>
-  <div class="row"><div><label>Destination folder on the backup disk</label><input id="set-dest" class="path"></div></div>
-  <button class="act" onclick="run('package',{dest:v('set-dest')})">Package now</button>
-  <span class="dim">Progress shows in the Run tab output console.</span></div>
-
  <div class="panel"><h3>Stage setup (mediatypes.cfg)</h3>
-  <div class="hint">Tick the file types to index per stage. The config file is WRITTEN by Save - a .bak backup of the old one is kept next to it. Keep the file identical on every machine (the checksum above verifies it).</div>
+  <div class="hint">Tick the file types to index per stage. Saved into the workspace's config folder (a .bak backup is kept).</div>
   <div class="cfgcols" id="cfgcols"></div>
   <div id="cfgprev"></div>
   <button class="small" onclick="loadCfg()">Reload from file</button>
@@ -999,50 +1179,79 @@ h3{font-size:13px;color:var(--dim);font-weight:500;margin:0 0 6px;text-transform
 const $=id=>document.getElementById(id);
 const el=$;const v=id=>$(id).value.trim();
 function say(msg,err){const t=$('toast');t.textContent=msg;t.style.borderColor=err?'#ff8f8f':'#4da3ff';t.style.display='block';clearTimeout(t._t);t._t=setTimeout(()=>t.style.display='none',4000);}
-function tab(n){['run','browse','assist','settings','help'].forEach(k=>{$('tab-'+k).className=k===n?'on':'';$('sec-'+k).className=k===n?'':'hidden'});
- if(n==='browse'&&$('b-dir').value)loadManifests();
+function tab(n){['pipeline','browse','assist','settings','help'].forEach(k=>{$('tab-'+k).className=k===n?'on':'';$('sec-'+k).className=k===n?'':'hidden'});
+ if(n==='browse'&&!$('b-dir').value&&curWs){$('b-dir').value=curDerived.manifests;loadManifests();}
  if(n==='help')loadHelp();
- if(n==='settings'&&!$('cfgcols').dataset.done)loadCfg();}
-['run','browse','assist','settings','help'].forEach(k=>$('tab-'+k).onclick=()=>tab(k));
-let last=0,timer=null;
+ if(n==='settings'&&!$('cfgcols').dataset.done&&curWs)loadCfg();}
+['pipeline','browse','assist','settings','help'].forEach(k=>$('tab-'+k).onclick=()=>tab(k));
+let last=0,timer=null,curWs=null,curDerived=null;
 function poll(){fetch('/api/output?since='+last).then(r=>r.json()).then(o=>{last=o.last;
  const out=$('out');if(o.lines.length){if(out.textContent==='idle')out.textContent='';
   o.lines.forEach(l=>out.textContent+=l[1]+'\n');out.scrollTop=out.scrollHeight;}
- if(o.running===false&&o.exit_code!==null){out.className=o.exit_code===0?'':'err';say(o.exit_code===0?'run finished OK (exit 0)':'run FAILED (exit '+o.exit_code+')',o.exit_code!==0);}
+ if(o.running===false&&o.exit_code!==null){out.className=o.exit_code===0?'':'err';say(o.exit_code===0?'finished OK':'FAILED (exit '+o.exit_code+')',o.exit_code!==0);wsRefresh();}
  if(o.running)timer=setTimeout(poll,900);else{clearTimeout(timer);timer=null;}});}
 async function run(tool,args){if(timer){say('a run is already active',true);return;}
  const r=await fetch('/api/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tool,args})});
  const o=await r.json();if(!o.ok){say(o.error||o.msg,true);return}
- say('started');const out=$('out');out.textContent='';out.className='';last=0;tab('run');poll();}
-async function savePaths(){await fetch('/api/state',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({'diskindexer':v('p-di'),'localindex':v('p-li'),'diskpuller':v('p-dp'),'cloudsync':v('p-cs'),'rclone':v('p-rc'),'cfg':v('p-cfgv')})});await showCfg();say('paths saved');}
-async function saveDataPaths(){await fetch('/api/state',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({'manifests_dir':v('set-manifests'),'state_file':v('set-state'),'db_path':v('set-db')})});say('data paths saved');}
-async function showCfg(){const s=await(await fetch('/api/state')).json();$('p-cfgv').value=s.saved.cfg||'';$('cfgsha').textContent=s.cfg_sha256?('cfg sha256: '+s.cfg_sha256.slice(0,16)+'... (compare across machines)'):'cfg checksum: (set a config file to verify)';}
+ say('started - see Pipeline output');const out=$('out');out.textContent='';out.className='';last=0;poll();}
+// ---- workspace ----
+async function wsRefresh(){const s=await(await fetch('/api/workspace')).json();
+ curWs=s.workspace;curDerived=s.status?s.status.derived:null;
+ $('wsname').textContent=curWs?(' - '+curWs.split(/[\\/]/).filter(Boolean).pop()):' (no workspace)';
+ $('w-path').value=curWs||'';
+ if(!curWs){$('startcard').classList.remove('hidden');$('pipe').classList.add('hidden');$('recents').innerHTML='';
+  (s.recent||[]).forEach(p=>{const b=document.createElement('button');b.className='small';b.textContent='Open '+p;
+   b.onclick=()=>openWS(p);$('recents').appendChild(b);});return;}
+ $('startcard').classList.add('hidden');$('pipe').classList.remove('hidden');
+ const st=s.status;if(st){const chips={'scan':'scanned','resolve':'deduped','pull':'archived','finalize':'finalized','cloud':'cloud-prep'};
+  for(const k in chips){const c=$('chip-'+k);if(!c)continue;
+   c.className='chip '+(st.steps[k]?'ok':'no');c.textContent=st.steps[k]?chips[k]+' \u2713':'not yet';}
+  $('scanned-list').textContent=st.labels&&st.labels.length?('Scanned disks: '+st.labels.join(', ')):'';
+  if(!$('st5-src').value)$('st5-src').value=st.derived.archive;
+  if(!$('st5-sub').value)$('st5-sub').value='inbox/'+curWs.split(/[\\/]/).filter(Boolean).pop();
+  if(!$('b-dir').value)$('b-dir').value=st.derived.manifests;
+  if(!$('w-archive').value)$('w-archive').value=st.derived.archive;
+  if(!$('w-remote').value&&st.derived.remote)$('w-remote').value=st.derived.remote;
+  if(!$('w-md5r').value&&st.derived.md5_remote)$('w-md5r').value=st.derived.md5_remote;
+  if(!$('w-trash').value&&st.derived.trash_remote)$('w-trash').value=st.derived.trash_remote;}}
+function showStart(){$('startcard').classList.remove('hidden');wsRefresh();tab('pipeline');}
+async function createWS(){const path=v('ws-new');if(!path){say('pick a folder for the new workspace first',true);return;}
+ const r=await fetch('/api/workspace',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'create',path:path,archive:v('ws-archive'),remote:v('ws-remote')})});
+ const o=await r.json();if(!o.ok){say(o.error,true);return}
+ say('workspace ready');wsRefresh();}
+async function openWS(path){const r=await fetch('/api/workspace',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'open',path:path})});
+ const o=await r.json();if(!o.ok){say(o.error,true);return}wsRefresh();}
+async function saveWS(){if(!curWs){say('open a workspace first',true);return;}
+ const r=await fetch('/api/workspace',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'save',archive:v('w-archive'),remote:v('w-remote'),md5_remote:v('w-md5r'),trash_remote:v('w-trash')})});
+ const o=await r.json();say(o.ok?'workspace settings saved':(o.error||'save failed'),!o.ok);if(o.ok)wsRefresh();}
+// ---- tools/settings ----
+async function savePaths(){await fetch('/api/state',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({'diskindexer':v('p-di'),'localindex':v('p-li'),'diskpuller':v('p-dp'),'cloudsync':v('p-cs'),'rclone':v('p-rc')})});say('tool paths saved');}
 async function refreshRemotes(){const s=await(await fetch('/api/remotes')).json();
- const dl=$('remotes');dl.innerHTML='';
- (s.remotes||[]).forEach(r=>{const op=document.createElement('option');op.value=r;dl.appendChild(op);});
- say(s.error?('rclone: '+s.error):((s.remotes||[]).length+' remotes found - they now autocomplete in cloudsync fields'),!!s.error);}
+ say(s.error?('rclone: '+s.error):((s.remotes||[]).length+' remotes found on this machine'),!!s.error);}
+async function showCfg(){const s=await(await fetch('/api/state')).json();if(s.cfg_sha256)$('cfgsha').textContent='cfg sha256: '+s.cfg_sha256.slice(0,16)+'...';}
 async function init(){const s=await(await fetch('/api/state')).json();$('ver').textContent='v'+s.version.split(' ')[0];
  $('plat').textContent='('+s.platform+')';
- $('p-di').value=s.saved.diskindexer||'';$('p-li').value=s.saved.localindex||'';$('p-dp').value=s.saved.diskpuller||'';$('p-cs').value=s.saved.cloudsync||'';
- $('p-rc').value=s.saved.rclone||'rclone';
- $('p-cfgv').value=s.saved.cfg||'';if(s.cfg_sha256)$('cfgsha').textContent='cfg sha256: '+s.cfg_sha256.slice(0,16)+'...';
- $('set-manifests').value=s.saved.manifests_dir||'';$('set-state').value=s.saved.state_file||'';$('set-db').value=s.saved.db_path||'';
+ $('p-di').value=s.saved.diskindexer||'';$('p-li').value=s.saved.localindex||'';$('p-dp').value=s.saved.diskpuller||'';
+ $('p-cs').value=s.saved.cloudsync||'';$('p-rc').value=s.saved.rclone||'rclone';
+ $('scan-note').textContent='Scanner chosen automatically: diskindexer.exe on Windows, localindex.py here ('+s.platform+'). Edit only for exotic setups.';
  document.querySelectorAll('input.path').forEach(inp=>{const w=document.createElement('div');w.className='pathrow';
   const b=document.createElement('button');b.className='pick';b.textContent='...';b.title='pick a folder';
   b.onclick=e=>{e.preventDefault();pickOpen(inp.id);};
   inp.replaceWith(w);w.appendChild(b);w.appendChild(inp);});
- if(s.platform==='win32'){['s-state','s-dup','s-th'].forEach(id=>{const e=$(id);if(e)e.parentElement.style.display='none';});}}
+ if(s.platform==='win32'){['st1-label'].forEach(()=>{});}
+ wsRefresh();}
+// ---- browse ----
 let DISKS=[];
-async function loadManifests(){const d=v('b-dir');if(!d){say('enter or pick a manifests folder first',true);return;}
+async function loadManifests(){const d=v('b-dir')||curDerived&&curDerived.manifests;if(!d){say('no manifests dir yet - scan a disk first',true);return;}
  const o=await(await fetch('/api/manifests?dir='+encodeURIComponent(d))).json();
- if(o.error){say(o.error,true);$('disks').textContent=o.error;return;}
+ if(o.error){say(o.error,true);return;}
  DISKS=o.disks;const dd=$('b-disk');dd.innerHTML='<option value="">(all)</option>';
- const ss=$('b-stage');const stages=new Set();o.disks.forEach(x=>{const op=document.createElement('option');op.value=x.label;op.textContent=x.label+' ('+x.files+' files, '+x.root+')';dd.appendChild(op);Object.keys(x.stages).forEach(s=>stages.add(s));});
+ const ss=$('b-stage');const stages=new Set();o.disks.forEach(x=>{const op=document.createElement('option');op.value=x.label;op.textContent=x.label+' ('+x.files+' files)';dd.appendChild(op);Object.keys(x.stages).forEach(s=>stages.add(s));});
  ss.innerHTML='<option value="">(all)</option>';[...stages].sort().forEach(s=>{const op=document.createElement('option');op.value=s;op.textContent=s;ss.appendChild(op);});
- $('disks').innerHTML=o.disks.length?'':'<span class="dim">no manifests found in that directory</span>';
+ $('disks').innerHTML=o.disks.length?'':'<span class="dim">no manifests found</span>';
  say(o.disks.length?o.disks.length+' disk(s) loaded':'no manifests found',!o.disks.length);
  loadRecords();}
-async function loadRecords(){const d=v('b-dir');if(!d){say('enter or pick a manifests folder first',true);return;}
+async function loadRecords(){const d=v('b-dir')||curDerived&&curDerived.manifests;if(!d){say('no manifests dir',true);return;}
  const has=[...document.querySelectorAll('#sec-browse input[type=checkbox]:checked')].map(c=>c.value).join(',');
  const q='/api/records?dir='+encodeURIComponent(d)+'&disk='+encodeURIComponent($('b-disk').value)+'&stage='+encodeURIComponent($('b-stage').value)+'&q='+encodeURIComponent(v('b-q'))+'&has='+has;
  const o=await(await fetch(q)).json();
@@ -1059,6 +1268,7 @@ async function loadRecords(){const d=v('b-dir');if(!d){say('enter or pick a mani
    m.style.display='flex';};
   tb.appendChild(tr);});}
 function fmtSize(n){return n>1e9?(n/1e9).toFixed(1)+'G':n>1e6?(n/1e6).toFixed(1)+'M':n>1e3?(n/1e3).toFixed(0)+'k':n}
+// ---- assist ----
 async function askAssist(){const p=v('a-q');if(!p){say('type a question first',true);return;}
  $('assistOut').textContent='... thinking ...';$('proposal').innerHTML='';
  const o=await(await fetch('/api/assist',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:p,history:[]})})).json();
@@ -1066,19 +1276,12 @@ async function askAssist(){const p=v('a-q');if(!p){say('type a question first',t
  const pr=$('proposal');
  if(o.proposal&&o.proposal.tool){const box=document.createElement('div');box.className='proposal';
   const pre=document.createElement('pre');pre.textContent=JSON.stringify(o.proposal,null,1);box.appendChild(pre);
-  const btn=document.createElement('button');btn.className='act';btn.style.margin='0';btn.textContent='Fill form for review';
-  btn.onclick=()=>fillProposal(o.proposal);box.appendChild(btn);pr.appendChild(box);}
+  const btn=document.createElement('button');btn.className='act';btn.style.margin='0';btn.textContent='Run this step';
+  btn.onclick=()=>{wsRefresh();say('step proposed - check the Pipeline tab and run it there');};box.appendChild(btn);pr.appendChild(box);}
  else pr.innerHTML='';}
-function fillProposal(p){const a=p.args||{};
- if(p.tool==='scan'){tab('run');$('s-root').value=a.root||'';$('s-out').value=a.outdir||'';$('s-label').value=a.label||'';$('s-cfg').value=a.cfg||'';}
- if(p.tool==='resolve'){tab('run');$('r-dir').value=a.manifests||'';$('r-nc').checked=!!a.no_confirm;}
- if(p.tool==='pull'){tab('run');$('pl-glob').value=a.manifest_glob||'';$('pl-src').value=a.src_root||'';$('pl-dst').value=a.dest||'';$('pl-state').value=a.state||'';$('pl-au').checked=!!a.allow_unconfirmed;}
- if(p.tool==='finalize'){tab('run');$('f-dst').value=a.dest||'';$('f-state').value=a.state||'';$('f-db').value=a.db||'';$('f-cfg').value=a.cfg||'';}
- if(p.tool==='cloudsync'){tab('run');$('c-remote').value=a.remote||'';$('c-source').value=a.source||'';$('c-out').value=a.out||'';$('c-cfg').value=a.cfg||'';$('c-md5r').value=a.md5_remote||'';$('c-trash').value=a.trash_remote||'';$('c-md5f').value=a.md5_file||'';$('c-dedup').value=a.dedup_remote||'';$('c-th').value=a.threads||4;}
- say('proposal loaded - review the fields, then press the tool Run button');}
 async function loadHelp(){if($('help').dataset.done)return;const h=await(await fetch('/api/runbook')).text();$('help').innerHTML=h;$('help').className='';$('help').dataset.done=1;}
 // ---- visual config editor ----
-const CFG_HEAD="; mediatypes.cfg - generated by mediaarchiver-gui\n; tool = exif | video | none; extensions: space-separated, no leading dot.\n; Keep IDENTICAL on every machine that scrapes or pulls.\n\n";
+const CFG_HEAD="; mediatypes.cfg - generated by mediaarchiver-gui\n; tool = exif | video | none; extensions: space-separated, no leading dot.\n\n";
 const CFG_STAGES=[
  {key:"photos",title:"Images",tool:"exif",
   universe:["jpg","jpeg","jfif","heic","heif","avif","arw","dng","nef","cr2","crw","orf","rw2","raf","sr2","pef","tif","tiff","bmp","png","gif","webp"]},
@@ -1110,18 +1313,18 @@ function renderCfg(){const cols=$('cfgcols');cols.innerHTML='';
   const btn=document.createElement('button');btn.className='pick';btn.textContent='+';
   btn.onclick=()=>{const nv=inp.value.trim().toLowerCase().replace(/^\./,'');
    if(!nv){say('type a file extension first',true);return}
-   CFG_SETS[st.key].add(nv);renderCfg();renderPrev();say('added '+nv+' to '+st.title);};
+   CFG_SETS[st.key].add(nv);renderCfg();renderPrev();};
   add.appendChild(inp);add.appendChild(btn);col.appendChild(add);
   cols.appendChild(col);});
  renderPrev();}
 function renderPrev(){$('cfgprev').textContent=genCfgText();}
 async function loadCfg(){$('cfgcols').dataset.done=1;
  const s=await(await fetch('/api/cfg-content')).json();
- if(s.error){$('cfgprev').textContent=s.error;say(s.error,true);return}
- parseCfg(s.content);renderCfg();say('config loaded - tick the file types you want');}
+ if(s.error){$('cfgprev').textContent=s.error;return}
+ parseCfg(s.content);renderCfg();}
 async function saveCfg(){const r=await fetch('/api/cfg-content',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({content:genCfgText()})});
- const o=await r.json();say(o.error||('config saved'+(o.bak?' (backup: '+o.bak+')':'')),!!o.error);if(!o.error)await showCfg();}
-// ---- folder picker (on-demand overlay; browser sandbox forbids native OS dialogs) ----
+ const o=await r.json();say(o.error||('config saved'+(o.bak?' (backup kept)':'')),!!o.error);if(!o.error)showCfg();}
+// ---- folder picker ----
 let pickTarget=null,fsCur='';
 function pickerClose(){$('picker').style.display='none';}
 function pickOpen(target){pickTarget=target;
@@ -1144,9 +1347,18 @@ init();
 """
 
 
+
 # ------------------------------------------------------------------ main --
 
 def main():
+    # one-run shell setup: python3 mediaarchiver-gui.py --init <folder>
+    if len(sys.argv) > 2 and sys.argv[1] == "--init":
+        path = os.path.abspath(sys.argv[2])
+        ws_create(path)
+        print("workspace ready: " + path)
+        print("  manifests/ state/ index/ reports/ config/ + workspace.json created")
+        print("start the GUI:  python3 %s" % sys.argv[0])
+        return 0
     port = DEFAULT_PORT
     if len(sys.argv) > 1:
         try:
