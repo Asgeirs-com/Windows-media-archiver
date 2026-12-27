@@ -268,9 +268,10 @@ The GUI is a thin client over the CLIs and the CATALOG:
   classification tags, perceptual groups (near-dup clusters), and
   EXIF PRESENCE (decision 24: files with no capture date surface as
   likely non-family content - a ranking signal, never a verdict).
-- BROWSE: thumbnails - local ones generated from the archive, cloud
-  ones via the Jotta API (cf. mifi/jotta); thumbnail identity
-  resolves through the catalog's perceptual keys (decision 18).
+- BROWSE: thumbnails per the thumbnail economy (decision 25) -
+  embedded EXIF thumbs first, harvested Thumbs.db second, cloud
+  previews third, local generation last; identity resolves through
+  the catalog's perceptual keys (decision 18).
 - SELECT and ACT: batch delete-from-cloud (undoable until the trash
   is purged), tag hunt-and-destroy, export selection lists.
 - CLASSIFY (decision 22): offline models on the archive machine tag
@@ -650,6 +651,32 @@ CREATE INDEX idx_files_sha ON files(sha256);
     Picasa and Windows Photo Gallery wrote FACE RECTANGLES into XMP,
     so old family libraries may carry pre-existing people tags the
     classification layer can adopt years early.
+25. **Thumbnail economy: harvest, never generate when a harvest
+    exists.** The GUI needs thumbnails at scale; generating them for
+    hundreds of thousands of images is expensive and pointless when
+    the sources already hold them. Precedence:
+    1. EMBEDDED EXIF thumbnails - camera JPEGs carry one inside the
+       APP1 segment, within the head the decision-24 scanner already
+       reads: extraction rides the first-read harvest for free.
+    2. Thumbs.db on source disks - XP-era family disks carry a
+       per-folder Thumbs.db (plain OLE compound file, readable
+       without the owning machine). Scrapers record them when
+       encountered; the pull copies them read-only into a thumbs/
+       provenance area. Forensic bonus: a Thumbs.db can hold a
+       thumbnail of a file too corrupt to decode - or of a file
+       deleted after the cache was built.
+    3. Cloud-served thumbnails - the Jotta API serves previews
+       (cf. mifi/jotta); the GUI lazy-fetches and caches them
+       permanently, keyed by content hash.
+    4. LOCAL GENERATION - the last resort, only for images with no
+       harvestable thumbnail.
+    Every cached thumbnail is keyed by content hash and registered
+    in the catalog's thumbnail cache; identity resolution still
+    goes through the perceptual-key lookup (decision 18). Honest
+    gap: macOS sources hold no per-folder thumbnail store
+    (.DS_Store is layout metadata only) - those fall through to
+    sources 1, 3 and 4. Picasa .picasa.ini files (face rects,
+    decision 24) are harvested alongside Thumbs.db when present.
 
 ## 6. Failure modes and handling
 
