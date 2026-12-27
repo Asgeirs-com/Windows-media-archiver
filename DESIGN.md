@@ -10,13 +10,18 @@ cross-reference stays valid.
 
 ## 1. Scope
 
-In scope: camera/phone captures (JPEG, HEIC, camera RAW, TIFF scans; MOV, AVI,
-MP4, AVCHD, DV-family video), dedup by content hash, EXIF-date organization,
-integrity verification, provenance tracking, crash resumability on both sides.
+The system migrates, deduplicates, verifies, backs up and curates
+family media across sources, machines and OSes. WHAT counts as media
+is a user selection, not a design constant: stages and extensions are
+configured per machine in mediatypes.cfg, and the current selection
+is documented as a snapshot in section 2.B (captures in; screenshots
+and downloads out). This section states only the constants:
 
-Out of scope (deliberate): screenshots and downloads (PNG, BMP, GIF, WebP, PSD;
-MKV, WebM, FLV, VOB), backup of system files, writing anything to source disks
-(all source access is read-only).
+Always in scope: dedup by content hash, integrity verification,
+provenance tracking, crash resumability on every side.
+
+Never in scope: backup of system files, writing anything to source
+disks (all source access is read-only).
 
 v2 note: the original document was OS-centric (Windows index, Linux
 pull) because that was the task. The system is now multi-OS by design:
@@ -65,6 +70,20 @@ contracts, the content catalog, archive management (pull, finalize,
 index), push to backup disk and cloud, and the photo-management GUI
 frontend. The Python services are stdlib-only (plus exiftool/ffprobe
 externals per OS); the GUI is a thin client over the CLIs.
+
+**User-selected datatypes (snapshot of mediatypes.cfg, the
+authoritative copy lives in the repo):**
+
+| Stage | Handler | Current selection (Asgeir) |
+| --- | --- | --- |
+| photos | exif | jpg, jpeg, heic, heif, arw - camera/phone captures, scans |
+| clips | video | mov, avi, mp4, avchd, dv, mod, tod - camera clips |
+| archives | none (commented out) | zip, rar, 7z - a later analysis pass |
+
+Excluded by this selection (deliberate): PNG, BMP, GIF, WebP, PSD,
+MKV, WebM, FLV, VOB - screenshots, downloads, ripped video. First
+stage claiming an extension wins (decision 10); the config is the
+contract between machines.
 
 ```mermaid
 flowchart TD
@@ -246,7 +265,9 @@ The GUI is a thin client over the CLIs and the CATALOG:
 
 - QUERY: source-path patterns (everything from one disk or folder),
   EXIF metadata (camera, date ranges), size/type/hash, provenance,
-  classification tags, perceptual groups (near-dup clusters).
+  classification tags, perceptual groups (near-dup clusters), and
+  EXIF PRESENCE (decision 24: files with no capture date surface as
+  likely non-family content - a ranking signal, never a verdict).
 - BROWSE: thumbnails - local ones generated from the archive, cloud
   ones via the Jotta API (cf. mifi/jotta); thumbnail identity
   resolves through the catalog's perceptual keys (decision 18).
@@ -263,7 +284,8 @@ The GUI is a thin client over the CLIs and the CATALOG:
 
 Decision 18: one queryable place that answers "where does content X
 live, and what is it?" - hashes (sha, md5, phash), names, sizes, EXIF
-dates, tags, and every known location across all disks, machines, and
+dates, first-read camera identity and EXIF presence (decision 24),
+tags, and every known location across all disks, machines, and
 the cloud. The rot hunt, near-dup report, GUI filtering, restore
 diffs, and hunt-and-destroy are all catalog clients. It is built at
 finalize time from the state files, manifests, listings, and audit
@@ -577,6 +599,43 @@ CREATE INDEX idx_files_sha ON files(sha256);
     scale - "show me everything tagged receipt or screenshot from
     disk M-2A70AD0D" replaces manual singling out, and selection
     feeds the batch delete and hunt-and-destroy flows.
+23. **Portability doctrine: OS-bound only where the OS IS the point.**
+    The v1 decisions read more Linux-bound than the system needs to
+    be. Bound by necessity: the C# indexer (Windows, because NTFS -
+    decision 1) and the full metadata pass with exiftool/ffprobe
+    (the archive machine is the go-to, but not a monopoly -
+    decision 8). Portable by design: EVERYTHING in stages B, C and
+    D - polling and listing, indexing, the catalog, dedup
+    bookkeeping, cloudsync, push to external disk and cloud - is
+    Python stdlib and runs on Windows, macOS and Linux alike. The
+    manifest/state/config contracts are the portability mechanism:
+    no component cares which OS wrote the file it reads.
+    Corollary: new code lands portable unless it touches an
+    OS-specific API, and OS-specific work lands behind a stage-A
+    scraper interface.
+24. **First-read metadata harvest, and EXIF absence as a signal.**
+    The per-image metadata database is a gold nugget of the whole
+    solution - so the original shoot date and camera identity
+    deserve extraction in the FIRST read, not only at finalize.
+    The decision-8 boundary is kept: no format parser
+    (exiftool-class) ever sits in the scrape loop. Instead a
+    MINIMAL, BOUNDED, hand-rolled EXIF scanner: for colliders, the
+    JPEG APP1 segment (DateTimeOriginal, Make, Model) lives inside
+    the 16KB head the pipeline ALREADY reads in stage A -
+    extraction is free; for unique-size files, one bounded head
+    read (<= 64KB, one seek, the stage-A cost class) buys the date
+    for every remaining file. The scanner bails on anything
+    unexpected: malformed input yields null, never an error, never
+    a hang - fail-safe by construction. The fields land in the
+    manifest (exif_date, make, model) and flow to the catalog.
+    Bonus signal: the ABSENCE of a capture date is a strong prior
+    that a file is not an original family capture (camera photos
+    virtually always carry one; downloads, screenshots and
+    re-encoded forwards typically do not) - stored as a catalog
+    field and used for GUI ranking and classification. A SIGNAL,
+    never a verdict: scanned family images and EXIF-stripping
+    editors are real, so absence ranks suspicion, it never
+    deletes.
 
 ## 6. Failure modes and handling
 
@@ -746,6 +805,16 @@ skipped and mapped to its remote path; duplicates within and across sources
 are skipped (earlier source wins); upload lists are exact per source with
 remote subpaths; printed rclone commands carry --files-from and --checksum;
 the MD5 cache makes reruns free. 13 checks; must pass before a real upload.
+
+### T10 — Cross-OS portability of the core suite (planned)
+
+The Python-side tests (T3b, T4, T5, T6, T8, T9) must eventually run
+on ALL THREE targets: Linux, macOS, and Windows Python (decision 23).
+SYNTHETIC-FIRST is the standing principle: every test builds its own
+fixture and never needs real family media, so the same suite runs
+anywhere Python runs. Planned for the core/GUI hardening era; the
+expected findings are path separators and external-tool
+availability (exiftool/ffprobe), nothing architectural.
 
 ## 8. Known limitations and future work
 
