@@ -1,4 +1,3 @@
-
 # DESIGN: Family Media Archive and Migration (v3)
 
 Version 2 restructured this document around the A-D lifecycle
@@ -719,7 +718,7 @@ diskindexer 1.7 (the md5 column); 1.8 will extend them again.
 ### T1 - Indexer compile and run (Windows, required first)
 
 ```
-C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /out:diskindexer.exe diskindexer.cs
+C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /r:System.Drawing.dll /out:diskindexer.exe diskindexer.cs
 ```
 
 **Pass:** compiles with zero errors. If it does not, stop and fix before
@@ -889,7 +888,9 @@ availability (exiftool/ffprobe), nothing architectural.
   Windows PC: csc build + T2/T3 rerun (asserting the 1.7 stamp) remain
   outstanding before the stage-C re-run can be trusted.
 - The 1.8 gold harvest (dHash, EXIF census, Thumbs.db recording -
-  decisions 24, 25) is designed but not yet built.
+  decisions 24, 25) is implemented and pushed; like 1.7 it awaits the
+  Windows csc build (now requiring /r:System.Drawing.dll) and the
+  T2/T3 rerun asserting the 1.8 stamp.
 - The Photos and Sync Jotta mountpoints are listing-quirky on this
   account (root recursion dead on Photos; `lsf --hash` never surfaces
   MD5s) - audits use per-month `lsjson --recursive --hash` (the account

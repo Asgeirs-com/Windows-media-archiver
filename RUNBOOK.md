@@ -1,4 +1,3 @@
-
 # Windows Disk Migration Runbook
 
 Move family photos and videos off old Windows hard disks onto a new external
@@ -48,7 +47,7 @@ ripped video).
 2. Open a **Command Prompt** (no Visual Studio, no installs needed) and compile:
 
    ```
-   C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /out:diskindexer.exe diskindexer.cs
+   C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /r:System.Drawing.dll /out:diskindexer.exe diskindexer.cs
    ```
 
 3. Run once per disk, from the folder containing `mediatypes.cfg`

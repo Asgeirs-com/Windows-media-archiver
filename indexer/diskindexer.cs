@@ -42,6 +42,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -60,6 +61,11 @@ namespace DiskIndexer
         public string Fp;      // fingerprint: "sha256:<hex>" (fully hashed) | "p64:<hex>" (head+tail 64KB) | null (untouched)
         public string Sha256;  // full content hash, null until confirmed
         public string Md5;    // cloud-tier content key (Jotta serves MD5); null unless fully hashed by 1.7+
+        public string Phash;   // dHash (64-bit hex, GDI+ decode); images only; null otherwise
+        public string ExifDate; // original capture date (ISO); null if absent or undecodable
+        public string Make;    // camera make; null if absent
+        public string Model;   // camera model; null if absent
+        public string Blocks;  // metadata-block census: E=EXIF X=XMP I=IPTC; "-" = scanned, none found; null = unscanned
         public string Err;     // null if ok
     }
 
@@ -74,6 +80,17 @@ namespace DiskIndexer
     {
         static List<StageDef> _stages = new List<StageDef>();
         static Dictionary<string, string> _extToStage = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        // 1.8: raster extensions GDI+ can decode (dHash target set); camera RAW/HEIC fall through to null
+        static readonly HashSet<string> _imgExts = new HashSet<string>(StringComparer.Ordinal)
+            { "jpg", "jpeg", "tif", "tiff", "bmp" };
+        // 1.8: per-folder thumbnail stores / photo-app metadata recorded during enumeration (decision 25)
+        static List<string> _harvestList;
+
+        static bool IsThumbStore(string name)
+        {
+            string n = name.ToLowerInvariant();
+            return n == "thumbs.db" || n == "picasa.ini" || n == ".picasa.ini";
+        }
         static readonly List<string> _errors = new List<string>();
         static long _bytesHashed = 0;
         static volatile bool _abort = false;
@@ -139,7 +156,7 @@ namespace DiskIndexer
         #endregion
 
         // Bump on every behavior change; tests assert this so exe/test skew is caught.
-        const string Version = "1.7 (2026-12-26)";
+        const string Version = "1.8 (2026-12-27)";
 
         static int Main(string[] args)
         {
@@ -217,6 +234,7 @@ namespace DiskIndexer
             // ---------- Phase 1: enumerate (metadata only, zero file reads) ----------
             Console.WriteLine("[1/1] Enumerating " + root + " ...");
             List<Rec> recs = new List<Rec>();
+            _harvestList = new List<string>();
             Walk("\\\\?\\" + root, "", recs);
             Dictionary<string, long> stageCount = new Dictionary<string, long>();
             foreach (Rec r in recs)
@@ -237,6 +255,13 @@ namespace DiskIndexer
             // unique on its own disk may duplicate one on another). Run:
             //     diskindexer.exe --resolve <outDir>
             // once every disk has been enumerated with all disks attached.
+            if (_harvestList.Count > 0)
+            {
+                string thumbsPath = Path.Combine(outDir, "thumbs-" + label + ".txt");
+                File.WriteAllLines(thumbsPath, _harvestList.ToArray(), new UTF8Encoding(false));
+                Console.WriteLine("      Thumbnail stores recorded: {0} entries -> {1} (copy these read-only during the pull)",
+                    _harvestList.Count, Path.GetFileName(thumbsPath));
+            }
             Console.WriteLine("      Metadata only: no files read. Next step:  diskindexer.exe --resolve " + outDir);
 
             // ---------- Write one manifest per stage (full rewrite each run) ----------
@@ -342,6 +367,11 @@ namespace DiskIndexer
                     r.Fp = o.ContainsKey("fp") ? o["fp"] : null;
                     r.Sha256 = o.ContainsKey("sha256") ? o["sha256"] : null;
                     r.Md5 = o.ContainsKey("md5") ? o["md5"] : null;
+                    r.Phash = o.ContainsKey("phash") ? o["phash"] : null;
+                    r.ExifDate = o.ContainsKey("exif_date") ? o["exif_date"] : null;
+                    r.Make = o.ContainsKey("make") ? o["make"] : null;
+                    r.Model = o.ContainsKey("model") ? o["model"] : null;
+                    r.Blocks = o.ContainsKey("blocks") ? o["blocks"] : null;
                     r.Err = o.ContainsKey("err") ? o["err"] : null;
                     if (r.RelPath == null) continue;
                     m.Recs.Add(r);
@@ -524,6 +554,52 @@ namespace DiskIndexer
                     phaseClock.Elapsed.TotalMinutes));
             }
 
+            // ---------- 1.8: EXIF harvest pass (decision 24) ----------
+            // One bounded <=64KB head read per image not yet scanned: buys the capture
+            // date, camera identity and metadata census for files tier-1 never opened.
+            if (!_abort)
+            {
+                Dictionary<string, List<RRef>> exifMap = new Dictionary<string, List<RRef>>(StringComparer.Ordinal);
+                Dictionary<string, long> exifEst = new Dictionary<string, long>(StringComparer.Ordinal);
+                long exifTotal = 0, exifBytes = 0;
+                foreach (ManFile m in mans)
+                {
+                    List<RRef> list = new List<RRef>();
+                    long est = 0;
+                    foreach (Rec r in m.Recs)
+                    {
+                        if (!_imgExts.Contains(r.Ext)) continue;
+                        if (r.Blocks != null) continue;   // already scanned in stage 3 or an earlier pass
+                        list.Add(new RRef { M = m, R = r });
+                        est += Math.Max(1L, Math.Min(r.Size, 65536L));
+                    }
+                    if (list.Count == 0) continue;
+                    exifMap[m.Label] = list;
+                    exifEst[m.Label] = est;
+                    exifTotal += list.Count;
+                    exifBytes += est;
+                }
+                if (exifTotal > 0)
+                {
+                    P(string.Format("Stage EXIF - first-read metadata harvest: {0:N0} images, est {1:0.0} GB of head reads.",
+                        exifTotal, exifBytes / 1073741824.0));
+                    phaseClock.Restart();
+                    workers.Clear();
+                    foreach (KeyValuePair<string, List<RRef>> kv in exifMap)
+                    {
+                        if (_abort) break;
+                        string lbl = kv.Key;
+                        List<RRef> exList = kv.Value;
+                        long exEst = exifEst[lbl];
+                        Thread t = new Thread(delegate() { ExifHarvestStage(dir, lbl, exList, exEst); });
+                        t.Start();
+                        workers.Add(t);
+                    }
+                    foreach (Thread t in workers) t.Join();
+                    P(string.Format("EXIF harvest complete in {0:0.0} min.", phaseClock.Elapsed.TotalMinutes));
+                }
+            }
+
             // ---------- duplicate statistics (name is a REPORT signal, never a criterion) ----------
             long dupGroups = 0, dupFiles = 0, sameNameGroups = 0, unconfirmed = 0;
             foreach (KeyValuePair<string, List<RRef>> kv in byFp)
@@ -581,6 +657,315 @@ namespace DiskIndexer
         // label's records, its own resume file, and the lock-protected helpers.
         static long _pending = 0;
 
+        // ==================== 1.8: first-read metadata harvest ====================
+
+        // Resume tail for the extra keys. includeDate=false for EXIF-pass lines,
+        // where the date already sits at the head of the value.
+        static string ExifTail(Rec r, bool includeDate)
+        {
+            StringBuilder sb = new StringBuilder();
+            if (includeDate && r.ExifDate != null) sb.Append("|ex:").Append(r.ExifDate);
+            if (r.Make != null) sb.Append("|mk:").Append(SanitizeKv(r.Make));
+            if (r.Model != null) sb.Append("|mo:").Append(SanitizeKv(r.Model));
+            if (r.Blocks != null) sb.Append("|bl:").Append(r.Blocks);
+            return sb.ToString();
+        }
+
+        static string SanitizeKv(string v)
+        {
+            return v.Replace('|', ' ').Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ');
+        }
+
+        // Minimal, bounded, hand-rolled EXIF/XMP/IPTC scanner over the head bytes
+        // (decision 24; the sanctioned exception to decision 8 - no exiftool-class
+        // parser ever runs in the scrape loop). Anything unexpected: no result,
+        // never an error, never a hang. JPEG: walk segments; TIFF-based files
+        // (scans, camera RAW): parse IFD0 directly.
+        static void ExifScan(string path, Rec r)
+        {
+            try
+            {
+                byte[] head = new byte[65536];
+                int n;
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+                    FileShare.Read | FileShare.Write | FileShare.Delete))
+                    n = fs.Read(head, 0, head.Length);
+                if (n < 8) { r.Blocks = "-"; return; }
+                string blocks = "";
+                bool hasXmp = false, hasIptc = false;
+                int tiff = -1;
+                if (head[0] == 0xFF && head[1] == 0xD8)
+                {
+                    int p = 2;
+                    while (p + 4 <= n)
+                    {
+                        if (head[p] != 0xFF) break;
+                        int marker = head[p + 1];
+                        if (marker == 0xD8 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) { p += 2; continue; }
+                        if (marker == 0xDA || marker == 0xD9) break;   // image data / EOI: stop
+                        int segLen = (head[p + 2] << 8) | head[p + 3];
+                        if (segLen < 2 || p + 2 + segLen > n) break;
+                        int dataStart = p + 4;
+                        int dataLen = segLen - 2;
+                        if (marker == 0xE1 && dataLen > 6)
+                        {
+                            // "Exif\0\0" -> TIFF structure follows
+                            if (head[dataStart] == 0x45 && head[dataStart + 1] == 0x78
+                                && head[dataStart + 2] == 0x69 && head[dataStart + 3] == 0x66
+                                && head[dataStart + 4] == 0x00 && head[dataStart + 5] == 0x00)
+                            { tiff = dataStart + 6; blocks += "E"; }
+                            // "http://ns.adobe.com/xap/1.0/" -> XMP (decision 24 census)
+                            else if (dataLen > 28 && head[dataStart] == 0x68 && head[dataStart + 1] == 0x74
+                                && head[dataStart + 2] == 0x74 && head[dataStart + 3] == 0x70
+                                && head[dataStart + 4] == 0x3A && head[dataStart + 5] == 0x2F
+                                && head[dataStart + 6] == 0x2F && head[dataStart + 7] == 0x6E
+                                && head[dataStart + 8] == 0x73 && head[dataStart + 9] == 0x2E
+                                && head[dataStart + 10] == 0x61 && head[dataStart + 11] == 0x64
+                                && head[dataStart + 12] == 0x6F && head[dataStart + 13] == 0x62
+                                && head[dataStart + 14] == 0x65 && head[dataStart + 15] == 0x2E
+                                && head[dataStart + 16] == 0x63 && head[dataStart + 17] == 0x6F
+                                && head[dataStart + 18] == 0x6D && head[dataStart + 19] == 0x2F
+                                && head[dataStart + 20] == 0x78 && head[dataStart + 21] == 0x61
+                                && head[dataStart + 22] == 0x70 && head[dataStart + 23] == 0x2F
+                                && head[dataStart + 24] == 0x31 && head[dataStart + 25] == 0x2E
+                                && head[dataStart + 26] == 0x30 && head[dataStart + 27] == 0x2F)
+                                hasXmp = true;
+                        }
+                        else if (marker == 0xED && dataLen > 14
+                            && head[dataStart] == 0x50 && head[dataStart + 1] == 0x68
+                            && head[dataStart + 2] == 0x6F && head[dataStart + 3] == 0x74
+                            && head[dataStart + 4] == 0x6F && head[dataStart + 5] == 0x73
+                            && head[dataStart + 6] == 0x68 && head[dataStart + 7] == 0x6F
+                            && head[dataStart + 8] == 0x70 && head[dataStart + 9] == 0x20
+                            && head[dataStart + 10] == 0x33 && head[dataStart + 11] == 0x2E
+                            && head[dataStart + 12] == 0x30 && head[dataStart + 13] == 0x00)
+                            hasIptc = true;   // "Photoshop 3.0\0" -> IPTC-IIM
+                        p = dataStart + dataLen;
+                    }
+                }
+                else if ((head[0] == 0x49 && head[1] == 0x49 && head[2] == 42 && head[3] == 0) ||
+                         (head[0] == 0x4D && head[1] == 0x4D && head[2] == 0 && head[3] == 42))
+                { tiff = 0; blocks += "E"; }   // TIFF-based (scans, camera RAW)
+                if (hasXmp) blocks += "X";
+                if (hasIptc) blocks += "I";
+                string date = null, make = null, model = null;
+                if (tiff >= 0) ReadTiffIfd(head, n, tiff, ref date, ref make, ref model);
+                r.ExifDate = date;
+                r.Make = make;
+                r.Model = model;
+                r.Blocks = blocks.Length == 0 ? "-" : blocks;
+            }
+            catch { }   // unreadable now (detached/flaky): leave unscanned, a re-run retries
+        }
+
+        static void ReadTiffIfd(byte[] b, int n, int tiffOff, ref string date, ref string make, ref string model)
+        {
+            try
+            {
+                if (tiffOff < 0 || tiffOff + 8 > n) return;
+                bool le = b[tiffOff] == 0x49;   // "II" little endian, "MM" big
+                int ifd0 = ReadU32(b, tiffOff + 4, le);
+                if (ifd0 <= 0) return;
+                int o = tiffOff + ifd0;
+                if (o + 2 > n) return;
+                int count = ReadU16(b, o, le);
+                if (count > 512) return;   // malformed: bail (bounded)
+                o += 2;
+                int exifIfd = -1;
+                for (int i = 0; i < count && o + 12 <= n; i++, o += 12)
+                {
+                    int tag = ReadU16(b, o, le);
+                    int type = ReadU16(b, o + 2, le);
+                    int cnt = ReadU32(b, o + 4, le);
+                    if (cnt < 0) continue;
+                    int typesz = TypeSize(type);
+                    if (typesz == 0) continue;
+                    long byteLen = (long)typesz * cnt;
+                    int valOff = o + 8;   // value inline when it fits in 4 bytes
+                    if (byteLen > 4)
+                    {
+                        valOff = tiffOff + ReadU32(b, o + 8, le);
+                        if (valOff < 0 || valOff >= n || valOff + byteLen > n) continue;
+                    }
+                    if (valOff < 0 || valOff >= n) continue;
+                    if (tag == 0x010F && make == null) make = ReadAscii(b, valOff, cnt);
+                    else if (tag == 0x0110 && model == null) model = ReadAscii(b, valOff, cnt);
+                    else if (tag == 0x8769) exifIfd = ReadU32(b, o + 8, le);
+                }
+                if (exifIfd > 0)
+                {
+                    int e = tiffOff + exifIfd;
+                    if (e >= 0 && e + 2 <= n)
+                    {
+                        int ecnt = ReadU16(b, e, le);
+                        if (ecnt > 512) return;
+                        int eo = e + 2;
+                        for (int i = 0; i < ecnt && eo + 12 <= n; i++, eo += 12)
+                        {
+                            int tag = ReadU16(b, eo, le);
+                            if (tag != 0x9003) continue;   // DateTimeOriginal
+                            int type = ReadU16(b, eo + 2, le);
+                            int cnt = ReadU32(b, eo + 4, le);
+                            if (cnt <= 0 || cnt > 64) continue;
+                            int vo = eo + 8;
+                            long bl = (long)TypeSize(type) * cnt;
+                            if (bl > 4)
+                            {
+                                vo = tiffOff + ReadU32(b, eo + 8, le);
+                                if (vo < 0 || vo >= n || vo + cnt > n) continue;
+                            }
+                            date = NormalizeExifDate(ReadAscii(b, vo, cnt));
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        static int ReadU16(byte[] b, int o, bool le)
+        {
+            return le ? (b[o] | (b[o + 1] << 8)) : ((b[o] << 8) | b[o + 1]);
+        }
+
+        static int ReadU32(byte[] b, int o, bool le)
+        {
+            if (o < 0 || o + 4 > b.Length) return 0;
+            return le
+                ? (int)((uint)(b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)))
+                : (int)((uint)((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]));
+        }
+
+        static int TypeSize(int t)
+        {
+            switch (t)
+            {
+                case 1: case 2: case 6: case 7: return 1;
+                case 3: case 8: return 2;
+                case 4: case 9: case 11: return 4;
+                case 5: case 10: case 12: return 8;
+                default: return 0;
+            }
+        }
+
+        static string ReadAscii(byte[] b, int o, int cnt)
+        {
+            if (cnt > 128) cnt = 128;
+            if (o < 0 || o >= b.Length) return null;
+            if (o + cnt > b.Length) cnt = b.Length - o;
+            if (cnt <= 0) return null;
+            StringBuilder sb = new StringBuilder(cnt);
+            for (int i = 0; i < cnt; i++)
+            {
+                char c = (char)b[o + i];
+                if (c == 0) break;
+                if (c >= ' ' && c < 127) sb.Append(c);
+            }
+            string v = sb.ToString().Trim();
+            return v.Length == 0 ? null : v;
+        }
+
+        // "2011:07:15 10:00:00" -> "2011-07-15T10:00:00"; null when not EXIF-shaped
+        static string NormalizeExifDate(string v)
+        {
+            if (v == null || v.Length < 19) return null;
+            if (v[4] != ':' || v[7] != ':') return null;
+            if (v[10] != ' ' && v[10] != 'T') return null;
+            return v.Substring(0, 4) + "-" + v.Substring(5, 2) + "-" + v.Substring(8, 2)
+                + "T" + v.Substring(11).Trim();
+        }
+
+        // 1.8: dHash via GDI+ (in-box System.Drawing; build needs /r:System.Drawing.dll).
+        // Decode failure of ANY kind -> null. GDI+ is a native decoder: the one place
+        // a hostile file could misbehave - accepted for family archives, wrapped so
+        // the pipeline never fails because of it.
+        static string DhashFile(string path)
+        {
+            try
+            {
+                using (Image img = Image.FromFile(path))
+                using (Bitmap bmp = new Bitmap(9, 8))
+                {
+                    using (Graphics g = Graphics.FromImage(bmp))
+                        g.DrawImage(img, new Rectangle(0, 0, 9, 8));
+                    byte[] lum = new byte[72];
+                    for (int y = 0; y < 8; y++)
+                        for (int x = 0; x < 9; x++)
+                        {
+                            Color c = bmp.GetPixel(x, y);
+                            lum[y * 9 + x] = (byte)((c.R * 299 + c.G * 587 + c.B * 114) / 1000);
+                        }
+                    ulong hash = 0;
+                    int bit = 63;
+                    for (int y = 0; y < 8; y++)
+                        for (int x = 0; x < 8; x++)
+                        {
+                            if (lum[y * 9 + x] > lum[y * 9 + x + 1]) hash |= 1UL << bit;
+                            bit--;
+                        }
+                    return hash.ToString("x16");
+                }
+            }
+            catch { return null; }
+        }
+
+        // 1.8: bounded head scan for images tier-1 never opened (decision 24).
+        static void ExifHarvestStage(string dir, string label, List<RRef> list, long estBytes)
+        {
+            try
+            {
+                string root = list[0].M.Root;
+                if (root == null || !DiskAttached(root, list))
+                {
+                    P(string.Format("Disk {0}: not attached - {1:N0} EXIF candidates pending. Attach it and re-run --resolve.",
+                        label, list.Count));
+                    Interlocked.Add(ref _pending, list.Count);
+                    return;
+                }
+                Dictionary<string, string> done = LoadResume(Path.Combine(dir, "resume-" + label + ".tsv"));
+                StreamWriter rw = new StreamWriter(Path.Combine(dir, "resume-" + label + ".tsv"), true, new UTF8Encoding(false));
+                rw.AutoFlush = true;
+                P(string.Format("Disk {0}: EXIF harvest - {1:N0} images, est {2:0.0} GB of head reads.",
+                    label, list.Count, estBytes / 1073741824.0));
+                int scanned = 0, reused = 0;
+                long myBytes = 0, windowBytes = 0;
+                Stopwatch clock = Stopwatch.StartNew();
+                foreach (RRef c in list)
+                {
+                    if (_abort) break;
+                    Rec r = c.R;
+                    string prev;
+                    if (done.TryGetValue(r.RelPath, out prev) && prev.StartsWith("ex:"))
+                    { ApplyResumeValue(r, prev); reused++; continue; }
+                    ExifScan(root + "\\" + r.RelPath, r);
+                    long cost = Math.Max(1L, Math.Min(r.Size, 65536L));
+                    myBytes += cost;
+                    windowBytes += cost;
+                    scanned++;
+                    // "ex:<date>" at the head; tail keys only (no duplicate date)
+                    rw.Write(EscapeTsv(r.RelPath)); rw.Write('\t');
+                    rw.WriteLine("ex:" + (r.ExifDate == null ? "" : r.ExifDate) + ExifTail(r, false));
+                    if (clock.ElapsedMilliseconds >= 30000)
+                    {
+                        double secs = clock.Elapsed.TotalSeconds;
+                        double rate = secs > 0 ? windowBytes / 1048576.0 / secs : 0;
+                        double eta = rate > 0 ? Math.Max(0, estBytes - myBytes) / 1048576.0 / rate : 0;
+                        P(string.Format("      {0}: EXIF {1:N0}/{2:N0} ({3:0}%), {4:0.0} MB/s, ETA ~{5:00}:{6:00}",
+                            label, scanned + reused, list.Count,
+                            100.0 * (scanned + reused) / Math.Max(1, list.Count),
+                            rate, (int)(eta / 60), ((int)eta) % 60));
+                        clock.Restart();
+                        windowBytes = 0;
+                    }
+                }
+                rw.Close();
+                P(string.Format("Disk {0}: EXIF harvest done - {1} scanned (reused {2}).", label, scanned, reused));
+            }
+            catch (Exception ex)
+            {
+                E("THREAD exif " + label + " :: " + ex.Message.Replace('\r', ' ').Replace('\n', ' '));
+            }
+        }
+
         static void FingerprintStageA(string dir, string label, List<RRef> list, long estBytes)
         {
             try
@@ -614,7 +999,7 @@ namespace DiskIndexer
                     }
                     if (r.Fp != null) { reused++; continue; }   // manifest already resolved by an earlier pass
                     string prev;
-                    if (done.TryGetValue(r.RelPath, out prev) && prev.Length > 0)
+                    if (done.TryGetValue(r.RelPath, out prev) && prev.Length > 0 && !prev.StartsWith("ex:"))
                     {
                         ApplyResumeValue(r, prev);
                         reused++;
@@ -747,8 +1132,17 @@ namespace DiskIndexer
                         r.Sha256 = sha;
                         r.Md5 = md5;
                         doneCount++;
-                        // 1.7: both keys in one resume line; ApplyResumeValue parses this back
-                        rw.Write(EscapeTsv(r.RelPath)); rw.Write('\t'); rw.WriteLine("sha256:" + sha + "|md5:" + md5);
+                        // 1.8 gold harvest: dHash + EXIF census ride the same (cache-warm) file
+                        if (_imgExts.Contains(r.Ext))
+                        {
+                            string ph = DhashFile(root + "\\" + r.RelPath);
+                            if (ph != null) r.Phash = ph;
+                        }
+                        ExifScan(root + "\\" + r.RelPath, r);
+                        // 1.7/1.8: all keys in one resume line; ApplyResumeValue parses this back
+                        rw.Write(EscapeTsv(r.RelPath)); rw.Write('\t');
+                        rw.WriteLine("sha256:" + sha + "|md5:" + md5
+                            + (r.Phash != null ? "|ph:" + r.Phash : "") + ExifTail(r, true));
                     }
                     else
                     {
@@ -912,18 +1306,38 @@ namespace DiskIndexer
 
         static void ApplyResumeValue(Rec r, string v)
         {
-            // 1.7: full-hash resume lines may carry a second key: "sha256:<hex>|md5:<hex>".
-            // Strip it for the fp/sha fields; keep the md5 on the record.
+            // 1.7/1.8 resume grammar. Full-hash lines carry extra keys after '|':
+            //   "sha256:<hex>|md5:<hex>|ph:<hex>|ex:<date>|mk:<make>|mo:<model>|bl:<E,X,I>"
+            // EXIF-pass lines have no fp key at all:
+            //   "ex:<date>|mk:...|mo:...|bl:..."
+            // fp/sha fields only ever come from the FIRST segment.
+            string b = v;
             int bar = v.IndexOf('|');
-            string b = bar >= 0 ? v.Substring(0, bar) : v;
             if (bar >= 0)
             {
-                int m5 = v.IndexOf("|md5:");
-                if (m5 >= 0) r.Md5 = v.Substring(m5 + 5);
+                b = v.Substring(0, bar);
+                string[] parts = v.Split('|');
+                for (int i = 1; i < parts.Length; i++)
+                {
+                    int c = parts[i].IndexOf(':');
+                    if (c <= 0) continue;
+                    string key = parts[i].Substring(0, c);
+                    string val = parts[i].Substring(c + 1);
+                    if (key == "md5") r.Md5 = val;
+                    else if (key == "ph") r.Phash = val;
+                    else if (key == "ex") r.ExifDate = val.Length == 0 ? null : val;
+                    else if (key == "mk") r.Make = val.Length == 0 ? null : val;
+                    else if (key == "mo") r.Model = val.Length == 0 ? null : val;
+                    else if (key == "bl") r.Blocks = val.Length == 0 ? null : val;
+                }
             }
             if (b.StartsWith("sha256:")) { r.Fp = b; r.Sha256 = b.Substring(7); }
             else if (b.StartsWith("p64:")) { r.Fp = b; }
             else if (b.StartsWith("h16:")) { r.Fp = b; }
+            else if (b.StartsWith("ex:"))   // EXIF-pass line: fp/sha stay untouched
+            {
+                if (r.ExifDate == null && b.Length > 3) r.ExifDate = b.Substring(3);
+            }
             else { r.Sha256 = b; r.Fp = "sha256:" + b; }   // legacy entries from pre-fingerprint runs
         }
 
@@ -1145,6 +1559,14 @@ namespace DiskIndexer
                         continue;
                     }
 
+                    if (IsThumbStore(name))
+                    {
+                        // 1.8: harvestable thumbnail store / photo-app metadata (decision 25);
+                        // never a media record - it goes to thumbs-<label>.txt for the pull
+                        if (_harvestList != null)
+                            _harvestList.Add(relDir.Length == 0 ? name : relDir + "\\" + name);
+                        continue;
+                    }
                     int dot = name.LastIndexOf('.');
                     if (dot < 1) continue;
                     string ext = name.Substring(dot + 1);
@@ -1243,6 +1665,16 @@ namespace DiskIndexer
                     else sb.Append("\"sha256\":null,");
                     if (r.Md5 != null) sb.Append("\"md5\":").Append(Json(r.Md5)).Append(",");
                     else sb.Append("\"md5\":null,");
+                    if (r.Phash != null) sb.Append("\"phash\":").Append(Json(r.Phash)).Append(",");
+                    else sb.Append("\"phash\":null,");
+                    if (r.ExifDate != null) sb.Append("\"exif_date\":").Append(Json(r.ExifDate)).Append(",");
+                    else sb.Append("\"exif_date\":null,");
+                    if (r.Make != null) sb.Append("\"make\":").Append(Json(r.Make)).Append(",");
+                    else sb.Append("\"make\":null,");
+                    if (r.Model != null) sb.Append("\"model\":").Append(Json(r.Model)).Append(",");
+                    else sb.Append("\"model\":null,");
+                    if (r.Blocks != null) sb.Append("\"blocks\":").Append(Json(r.Blocks)).Append(",");
+                    else sb.Append("\"blocks\":null,");
                     if (r.Err != null) sb.Append("\"err\":").Append(Json(r.Err));
                     else sb.Append("\"err\":null");
                     sb.Append("}");
