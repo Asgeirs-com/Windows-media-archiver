@@ -281,6 +281,11 @@ CREATE INDEX idx_files_sha ON files(sha256);
     paths. Queries by hash / name / size / date power the rot hunt
     (find all copies of X and their per-copy hashes), duplicate
     understanding, and "which disk was that photo on" archaeology.
+    The catalog also carries each image's PERCEPTUAL key (dHash,
+    optional color-layout grid as secondary confirmation - color
+    histograms are rejected as a primary key: structure-blind and
+    unreliable at thumbnail scale). That makes the catalog a
+    resolution service: thumbnail in, file identity out.
 19. **Roadmap** (design direction, not commitments):
     - Cloud-to-local RESTORE: a reverse cloudsync - list the cloud,
       diff against the local index, download what exists only in the
@@ -300,6 +305,23 @@ CREATE INDEX idx_files_sha ON files(sha256);
       phone with a card reader could run cloudsync directly against
       the registry; iOS needs the Files/Shortcuts route. Exploration
       item, low priority while desktops work.
+    - GUI layer (Asgeir's addition, Dec 27): a graphical front end
+      over the CLIs - path selection, variable setting, one-click
+      runs of the pipeline stages (shell scripting is not human
+      friendly). BROWSES with thumbnails: local thumbs generated from
+      the archive, cloud thumbs via the Jotta API (cf. mifi/jotta
+      for API patterns). Thumbnail-to-file resolution rides the
+      perceptual-key lookup: dHash the thumbnail, nearest-neighbor
+      against the catalog's phash column (a 160x120 thumb matches
+      its full-size original within ~0-4 Hamming bits; below ~32x32
+      signatures get noisy; cropped thumbnails need the face-embedding
+      layer). Include an AI ASSISTANT pane: natural language -> the
+      right pipeline command, because this pipeline's complexity is
+      exactly what agents handle well. Safety boundary: the assistant
+      proposes, the human confirms anything destructive; read-only
+      actions may run directly. Design principle: the CLI stays the
+      engine and remains scriptable - the GUI is a thin, replaceable
+      client, never the only interface.
 
 20. **The delete list: cloud trash as a NEGATIVE reference set**
     (cloudsync 1.4). Deliberately deleted cloud content is harvested
