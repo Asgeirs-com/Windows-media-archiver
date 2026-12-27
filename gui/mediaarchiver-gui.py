@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """mediaarchiver-gui - thin local web client over the media-archiver CLIs.
 
@@ -23,6 +24,7 @@ v1 scope:
     It can propose; only YOU press Run.
 """
 
+import hashlib
 import json
 import mimetypes
 import os
@@ -63,6 +65,23 @@ def save_saved(st):
 
 SAVED = load_saved()
 
+def _secret_values():
+    # env values that look like credentials never reach the output console
+    out = []
+    for k, v in os.environ.items():
+        if len(v) >= 8 and any(t in k.upper()
+                               for t in ("KEY", "TOKEN", "SECRET", "PASSWORD")):
+            out.append(v)
+    return out
+
+SECRETS = _secret_values()
+
+def redact(text):
+    for sec in SECRETS:
+        if sec in text:
+            text = text.replace(sec, "[REDACTED]")
+    return text
+
 class RunState:
     def __init__(self):
         self.lock = threading.Lock()
@@ -76,6 +95,7 @@ class RunState:
 RUN = RunState()
 
 def run_lines(text):
+    text = redact(text)
     with RUN.lock:
         RUN.seq += 1
         RUN.lines.append((RUN.seq, text))
@@ -283,18 +303,43 @@ class Handler(BaseHTTPRequestHandler):
         if not head:
             self.wfile.write(body)
 
+    def forbidden_origin(self):
+        # loopback binding does not stop a browser page on another site from
+        # issuing requests here (CSRF): require same-origin (or no Origin at
+        # all, i.e. curl / same-origin navigation). A remote Origin gets 403.
+        origin = self.headers.get("Origin")
+        if not origin:
+            return False
+        try:
+            u = urllib.parse.urlparse(origin)
+        except Exception:
+            return True
+        return u.hostname not in ("127.0.0.1", "localhost")
+
     def do_HEAD(self):
         self.reply(200, b"", head=True)
 
     def do_GET(self):
+        if self.forbidden_origin():
+            self.reply(403, json.dumps({"error": "cross-origin refused"}))
+            return
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
         if u.path == "/" or u.path == "/index.html":
             self.reply(200, PAGE, "text/html; charset=utf-8")
             return
         if u.path == "/api/state":
+            cfg = SAVED.get("cfg", "")
+            cfg_sha = None
+            if cfg and os.path.isfile(cfg):
+                h = hashlib.sha256()
+                with open(cfg, "rb") as f:
+                    for chunk in iter(lambda: f.read(65536), b""):
+                        h.update(chunk)
+                cfg_sha = h.hexdigest()
             self.reply(200, json.dumps({
-                "version": VERSION, "saved": SAVED,
+                "version": VERSION, "saved": SAVED, "cfg": cfg,
+                "cfg_sha256": cfg_sha,
                 "tools": {k: bool(SAVED.get(k)) for k in
                           ("diskindexer", "diskpuller", "cloudsync")}}))
             return
@@ -313,6 +358,9 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, json.dumps({"error": "not found"}))
 
     def do_POST(self):
+        if self.forbidden_origin():
+            self.reply(403, json.dumps({"error": "cross-origin refused"}))
+            return
         u = urllib.parse.urlparse(self.path)
         n = int(self.headers.get("Content-Length") or 0)
         try:
@@ -523,7 +571,9 @@ h3{font-size:13px;color:var(--dim);font-weight:500;margin:0 0 6px;text-transform
   <div><label>diskindexer (exe on Windows / mono)</label><input id="p-di"></div>
   <div><label>diskpuller.py</label><input id="p-dp"></div>
   <div><label>cloudsync.py</label><input id="p-cs"></div>
- </div><button class="small" onclick="savePaths()">Save paths</button></div>
+  <div><label>Config file to verify (checksum vs other machines)</label><input id="p-cfgv"></div>
+ </div><button class="small" onclick="savePaths()">Save paths</button>
+ <span id="cfgsha" class="dim"></span></div>
 
  <div class="panel"><h3>Scan a disk (enumerate, metadata only)</h3><div class="row">
   <div><label>Disk root</label><input id="s-root" placeholder="D:\"></div>
@@ -612,9 +662,11 @@ function poll(){fetch('/api/output?since='+last).then(r=>r.json()).then(o=>{last
 async function run(tool,args){if(timer)return;const r=await fetch('/api/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tool,args})});
  const o=await r.json();if(!o.ok){alert(o.error||o.msg);return}
  const out=$('out');out.textContent='';out.className='';last=0;out.dataset.cmd='';poll();}
-async function savePaths(){await fetch('/api/state',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({'diskindexer':v('p-di'),'diskpuller':v('p-dp'),'cloudsync':v('p-cs')})});alert('saved');}
+async function savePaths(){await fetch('/api/state',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({'diskindexer':v('p-di'),'diskpuller':v('p-dp'),'cloudsync':v('p-cs'),'cfg':v('p-cfgv')})});await showCfg();alert('saved');}
+async function showCfg(){const s=await(await fetch('/api/state')).json();$('p-cfgv').value=s.saved.cfg||'';$('cfgsha').textContent=s.cfg_sha256?('cfg sha256: '+s.cfg_sha256.slice(0,16)+'...'):'cfg checksum: (set a config file to verify)';}
 async function init(){const s=await(await fetch('/api/state')).json();$('ver').textContent='v'+s.version.split(' ')[0];
- $('p-di').value=s.saved.diskindexer||'';$('p-dp').value=s.saved.diskpuller||'';$('p-cs').value=s.saved.cloudsync||'';}
+ $('p-di').value=s.saved.diskindexer||'';$('p-dp').value=s.saved.diskpuller||'';$('p-cs').value=s.saved.cloudsync||'';
+ $('p-cfgv').value=s.saved.cfg||'';$('cfgsha').textContent=s.cfg_sha256?('cfg sha256: '+s.cfg_sha256.slice(0,16)+'...'):'cfg checksum: (set a config file to verify)';}
 init();
 let DISKS=[];
 async function loadManifests(){const d=v('b-dir');if(!d)return;

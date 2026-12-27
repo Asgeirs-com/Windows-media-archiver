@@ -722,6 +722,10 @@ CREATE INDEX idx_files_sha ON files(sha256);
 | Duplicate manifest lines / stale manifests | Idempotent by (disk, src) key; safe re-runs |
 | Disk physically failing | Stop on repeated read errors; image with `ddrescue` instead (RUNBOOK) |
 | Cloud listing/trash unreachable | Warning, run continues without that set (stale-safe); house-rule ladder in RUNBOOK 10/12 |
+| Cross-origin request to the GUI | Origin guard: 403 (loopback + same-origin only; CSRF impossible from a remote page) |
+| Credential value in tool output | Redacted from the GUI console (env KEY/TOKEN/SECRET/PASSWORD values) |
+| Finalize state/db count mismatch | Validated after commit; WARNING printed - investigate before trusting the index |
+| mediatypes.cfg drift between machines | GUI displays the config sha256; compare across machines at a glance |
 | rclone config copied between machines | Forbidden: Jotta token-family reuse breaks BOTH machines; each machine authenticates itself |
 
 ## 7. Test procedures
@@ -991,3 +995,36 @@ Findings and fixes applied in this version:
 
 No decision numbers changed; every cross-reference elsewhere in
 the project (RUNBOOK, knowledge base) remains valid.
+
+### v3.1 external review response (Dec 27)
+
+An external architecture review raised security and design findings;
+dispositions (all verified against the actual code, fixes pushed):
+
+| Finding | Disposition |
+| --- | --- |
+| GUI path traversal / LFI | Already contained: /raw enforces realpath containment; T-GUI asserts 403 on traversal. ADDED beyond it: a cross-ORIGIN guard - loopback binding alone does not stop a malicious page from issuing requests (CSRF); requests with a remote Origin header are now refused with 403 (tested). |
+| Credential leakage to the GUI console | ADDED: streaming output redacts any env value whose name contains KEY/TOKEN/SECRET/PASSWORD; commands are assembled server-side and never contain credentials by construction. |
+| rclone.conf sharing codified | Already law: decision 15, RUNBOOK sections 11/13 ("never copy rclone configs"). Re-affirmed. |
+| JSONL parsers must tolerate missing keys | Verified MET: all three consumers are null-tolerant (diskindexer ContainsKey; diskpuller/localindex/cloudsync/GUI use .get(); the puller even handles legacy fp-less manifests explicitly). Contract: absent = null. |
+| SQLite WAL on index.db | FIXED: finalize now sets PRAGMA journal_mode=WAL; plus a silent-truncation guard - state-entry count vs db-row count validated after commit, WARNING on mismatch (also answers review discussion item 2). |
+| Global resolve memory footprint | Measured, not assumed: the Dec 17 real run loaded all 745k records on the actual machine and completed; staging-DB escalation is documented as a contingency (a low-RAM MACHINE problem), not a current defect. |
+| mediatypes.cfg checksum across machines | IMPLEMENTED: the GUI computes and displays the config's sha256 (compare machines at a glance). |
+| dHash consistency across libraries | Decision 26 (below): spec pinned, single writer, threshold matching. |
+
+26. **Perceptual-key canonicalization: one spec, one writer,
+    threshold matching.** The dHash64 SPEC is pinned: decode, scale
+    to 9x8, luminance = ITU-R 601 (0.299R + 0.587G + 0.114B), 64
+    horizontal comparisons in row-major order, bit 63 down to bit 0,
+    16 hex chars. SINGLE WRITER: a file's phash is computed once, by
+    the scraper's first-read harvest (diskindexer 1.8), and flows
+    manifest -> catalog; the Linux side never recomputes an existing
+    phash (a recompute under another library is a NEW key, never a
+    replacement). THRESHOLD MATCHING: every lookup (thumbnail
+    resolution, near-dup clustering) uses Hamming DISTANCE with a
+    documented threshold - small for thumbnail identity, wider for
+    near-dup review - never exact equality. Cross-library
+    interpolation drift (typically 1-3 bits) is therefore absorbed
+    by construction: consistency of SEMANTICS is guaranteed by the
+    pinned spec, and residual bit drift is inside the match
+    threshold by design.

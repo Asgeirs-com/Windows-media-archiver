@@ -555,6 +555,9 @@ python3 gui/mediaarchiver-gui.py          # opens http://127.0.0.1:8765
   exact invocation; you review the filled form and press Run.
   Without a key it shows local help. It proposes; you confirm.
 - SECURITY: binds 127.0.0.1 only - never port-forward or expose it.
+  Cross-origin requests are refused (a remote web page cannot drive
+  the GUI via CSRF); credential-looking values are redacted from the
+  output console; /raw enforces path containment.
   Destructive D-stage operations (cloud delete, trash purge) are NOT
   in the GUI v1: they stay CLI-run, report-first.
 

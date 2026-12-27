@@ -641,6 +641,7 @@ def cmd_finalize(args):
                      meta.get("duration_s"), meta.get("codec")))
 
     db = sqlite3.connect(args.db)
+    db.execute("PRAGMA journal_mode=WAL")   # concurrent readers during finalize: no lock errors
     db.executescript("""
     CREATE TABLE IF NOT EXISTS files(
       dst TEXT PRIMARY KEY, stage TEXT, ext TEXT, size INTEGER, sha256 TEXT, fp TEXT,
@@ -662,6 +663,13 @@ def cmd_finalize(args):
         db.execute("DELETE FROM duplicates")
         db.executemany("INSERT INTO duplicates VALUES (?,?,?,?,?,?,?,?)", dup_rows)
     db.commit()
+    # review v3.1: silent-truncation guard - every state entry must land in the db
+    n_db = db.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+    if n_db != len(rows):
+        err("WARNING: %d state entries but %d db rows - destination collisions "
+            "or state anomalies; investigate before trusting the index." % (len(rows), n_db))
+    else:
+        err("Index validation OK: %d state entries == %d db rows." % (len(rows), n_db))
 
     # human-friendly provenance: every archived file with its original disk
     # and full source path. Folder names often carry family context
