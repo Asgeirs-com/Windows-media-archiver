@@ -284,7 +284,8 @@ The GUI is a thin client over the CLIs and the CATALOG:
 
 Decision 18: one queryable place that answers "where does content X
 live, and what is it?" - hashes (sha, md5, phash), names, sizes, EXIF
-dates, first-read camera identity and EXIF presence (decision 24),
+dates, first-read camera identity, EXIF presence and metadata-block
+census EXIF/XMP/IPTC (decision 24),
 tags, and every known location across all disks, machines, and
 the cloud. The rot hunt, near-dup report, GUI filtering, restore
 diffs, and hunt-and-destroy are all catalog clients. It is built at
@@ -636,6 +637,19 @@ CREATE INDEX idx_files_sha ON files(sha256);
     never a verdict: scanned family images and EXIF-stripping
     editors are real, so absence ranks suspicion, it never
     deletes.
+    The same bounded head scan performs a METADATA-STANDARDS census:
+    JPEGs can carry three industry-standard blocks, all within the
+    head region - EXIF (camera capture data), IPTC-IIM (the press/
+    photo-agency standard: caption, keywords, byline) and XMP
+    (Adobe's ISO 16684 platform, where editors write ratings,
+    keywords, people tags; modern IPTC is XMP-based). The scanner
+    records block PRESENCE and a few cheap fields (XMP CreatorTool,
+    rating). Presence of XMP/IPTC is itself a catalog signal - the
+    POSITIVE mirror of EXIF absence: a deliberately edited or
+    professionally curated photo, a strong KEEP prior. Notably,
+    Picasa and Windows Photo Gallery wrote FACE RECTANGLES into XMP,
+    so old family libraries may carry pre-existing people tags the
+    classification layer can adopt years early.
 
 ## 6. Failure modes and handling
 
