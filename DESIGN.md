@@ -1,12 +1,15 @@
 
-# DESIGN: Family Media Archive and Migration (v2)
+# DESIGN: Family Media Archive and Migration (v3)
 
-Version 2 restructures the document around the A-D lifecycle
+Version 2 restructured this document around the A-D lifecycle
 (section 2, with figures) and a function reference (section 3),
 as the system now spans multiple OSes, machines and the cloud.
-Sections 4-9 (contracts, decisions, failure modes, tests,
-limitations, layout) are preserved unchanged from v1 so every
-cross-reference stays valid.
+Version 3 is the expert design review pass: contracts, tests and
+the repository layout are re-synced with the code as built
+(diskindexer 1.7, cloudsync 1.4), the decision-8/24 boundary is
+made explicit, machine-neutral wording is applied per the
+portability doctrine, and the findings are listed in the section
+10 changelog. Decisions keep their stable numbers (1-25).
 
 ## 1. Scope
 
@@ -33,9 +36,9 @@ section 2 for the A-D breakdown and section 3 for functions.
 
 The system is one pipeline, read two ways. This section is the LIFECYCLE
 view: where content is in its journey (A to D). Section 3 is the
-FUNCTION view: which capability runs where, on any OS. Older readers:
-the original concrete architecture drawing and the component map are
-preserved at the end of this section.
+FUNCTION view: which capability runs where, on any OS. For the
+concrete current implementation, the original architecture drawing
+and the component map are preserved at the end of this section.
 
 ```mermaid
 flowchart LR
@@ -300,7 +303,7 @@ CSVs the pipeline already produces.
 ```json
 {"stage":"photos","path":"Users\\asgeir\\Pictures\\IMG_001.jpg","ext":"jpg",
  "size":3041255,"mtime":"2011-07-15T10:00:00Z","fp":"p64:9f2a...c1",
- "sha256":null,"err":null}
+ "sha256":null,"md5":null,"err":null}
 ```
 
 The **first line is a `_meta` header** (consumers skip any record containing
@@ -326,17 +329,25 @@ serial, so content identity is used instead.
   SHA-256 of empty input
   (`e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`)
   without being read.
+- `md5`: the cloud-tier key (diskindexer 1.7+), emitted by the writer as
+  `null` for every record until stage 3 fills it; absent in pre-1.7
+  manifests and tolerated as null by all consumers. Planned 1.8 columns
+  (`phash`, `exif_date`, `make`, `model`, `blocks`) follow the same
+  null-tolerant convention: writers always emit the key, readers treat
+  absent as null.
 - `err`: fingerprint/hash error text, or `null`. A file with `err` is still
   copied later; it just cannot be dedup-checked.
 - `<label>`: drive letter + NTFS volume serial (e.g. `D-4A1B2C3D`). Two
   physical disks that both carried letter `D:` can never be confused.
 
 **Resume file** (`resume-<label>.tsv`): `escaped-relpath<TAB>value`, appended
-after every successful fingerprint or full hash (`value` = `p64:<hex>`,
-`sha256:<hex>`, or a legacy bare hex from pre-fingerprint runs). A crash loses
-at most the line in flight.
+after every successful fingerprint or full hash. `value` grammar:
+`p64:<hex>` (partial fingerprint), `sha256:<hex>` (pre-1.7 full hash),
+`sha256:<hex>|md5:<hex>` (1.7+ full hash, both keys), or a legacy bare hex
+from pre-fingerprint runs; consumers strip anything after `|` before
+using fp/sha fields. A crash loses at most the line in flight.
 
-**State file** (`copied.jsonl`, Linux): one JSON object per copied file:
+**State file** (`copied.jsonl`, archive machine): one JSON object per copied file:
 `{disk, src, dst, sha256, fp, size, mtime, stage, ext}`. The sha256 is ALWAYS
 computed during the copy (the bytes are in RAM anyway) and verified against the
 manifest when it has one, so the archive ends with a complete verified hash
@@ -432,7 +443,10 @@ CREATE INDEX idx_files_sha ON files(sha256);
    file), metadata is best-effort (a missing EXIF tag is a shrug). exiftool's
    own hash feature (`ImageDataHash`) covers raw image payloads only, not whole
    files or videos, and a corrupt file can hang a format parser, so no parser
-   ever sits in the manifest loop. Dedup-first also means metadata is extracted
+   ever sits in the manifest loop. (Amended by decision 24: a minimal,
+   bounded, hand-rolled scanner with fail-safe bail-out is the sanctioned
+   exception; exiftool-class parsers remain outside the scrape loop.)
+   Dedup-first also means metadata is extracted
    only for kept files, typically 20 to 40 percent fewer.
 9. **exFAT destination** (Windows/Mac/Linux interop, files over 4 GB). No
    journal: always unmount cleanly. SQLite index and state files live on the
@@ -511,7 +525,8 @@ CREATE INDEX idx_files_sha ON files(sha256);
     everything needed to answer "where does content X live?" (manifests,
     md5.cache, cloud listings, audit CSVs, the SQLite index) - but
     scattered across machines and formats. A consolidated catalog
-    (catalog.db, built on the Linux box at finalize) joins per-file
+    (catalog.db, built at finalize time on the archive machine - portable per
+    decision 23) joins per-file
     hashes, sizes, names, EXIF dates, and EVERY known location: local
     archive, each old disk, the Seagate, phone timeline, Sync, cloud
     paths. Queries by hash / name / size / date power the rot hunt
@@ -695,11 +710,13 @@ CREATE INDEX idx_files_sha ON files(sha256);
 
 ## 7. Test procedures
 
-Tests T3b to T6 run entirely on Linux with synthetic data and were executed
-against the current code. T1, T2, T3 run on the Windows PC. T7 is the
-real-world pilot.
+All Python-side tests (T3b-T6, T8, T9) run on synthetic data they build
+themselves and were executed against the current code on Linux; T10 moves
+them to all three OSes. T1, T2, T3 run on the Windows PC. T7 is the
+real-world pilot. Windows-side test expectations below are updated for
+diskindexer 1.7 (the md5 column); 1.8 will extend them again.
 
-### T1 — Indexer compile and run (Windows, required first)
+### T1 - Indexer compile and run (Windows, required first)
 
 ```
 C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /out:diskindexer.exe diskindexer.cs
@@ -708,7 +725,7 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /out:diskindexer.exe dis
 **Pass:** compiles with zero errors. If it does not, stop and fix before
 anything else; nothing else can be trusted until the indexer compiles.
 
-### T2 — Indexer ENUMERATE mode on a fixture folder (Windows)
+### T2 - Indexer ENUMERATE mode on a fixture folder (Windows)
 
 Automated: `powershell -ExecutionPolicy Bypass -File tests\t2-test.ps1`
 (builds its own fixture). Manual equivalent: run the indexer on a folder with
@@ -721,14 +738,15 @@ diskindexer.exe C:\T2 C:\T2out mydisk
 
 **Pass criteria:**
 - `manifest-mydisk-photos.jsonl` has a `_meta` first line (disk/drive/root/
-  stage), then 6 records, EVERY record with `fp` and `sha256` null:
-  enumeration is metadata-only, no file was opened.
+  stage), then 6 records, EVERY record with `fp`, `sha256` and `md5` null
+  (1.7 emits the md5 key as null in enumerate mode): enumeration is
+  metadata-only, no file was opened.
 - `manifest-mydisk-clips.jsonl` lists `film.mov` only; no `[archives]`
   manifest; `screenshot.png` absent; the `æøå` path intact (UTF-8).
 - No `resume-mydisk.tsv` (enumerate mode never hashes).
 - `errors-mydisk.txt` exists and is 0 bytes (BOM-free).
 
-### T3 — Indexer RESOLVE mode on two synthetic disks (Windows)
+### T3 - Indexer RESOLVE mode on two synthetic disks (Windows)
 
 Automated: `powershell -ExecutionPolicy Bypass -File tests\t3-test.ps1`
 (builds TWO fixture disks with a small duplicate trio, a >128 KB cross-disk
@@ -742,7 +760,10 @@ diskindexer.exe --resolve C:\T3out
 
 **Pass criteria:**
 - Small trio: `fp = "sha256:..."` equal for all three, matching an
-  independent `Get-FileHash` (fully hashed for free).
+  independent `Get-FileHash` (fully hashed for free); since 1.7 each
+  also carries an `md5` matching an independent `Get-FileHash
+  -Algorithm MD5` (the dual-hash resume line is
+  `sha256:<hex>|md5:<hex>`).
 - Large cross-disk pair: identical `p64:` fingerprints on both disks, then
   full `sha256` confirmed equal on both.
 - Cross-disk empty files: empty-input SHA constant, never read.
@@ -750,7 +771,7 @@ diskindexer.exe --resolve C:\T3out
 - Resolve exit 0; with a manifest for a non-attached disk: exit 1, that disk
   reported pending, its records untouched; a re-run reuses fingerprints.
 
-### T3b — Puller on synthetic manifests (Linux)
+### T3b - Puller on synthetic manifests (Python)
 
 Automated: `python3 tests/t4-puller-test.py` (builds its own fake shares
 and manifests, runs pull/resume/strict-gate/allow-unconfirmed/finalize,
@@ -788,14 +809,14 @@ python3 diskpuller.py pull --manifest 'manifest-*.jsonl' \
   `archive/<stage>/<year>/<year-month>/`; no PNG anywhere.
 - `duplicates.csv` has exactly 2 rows; the losers are the expected paths.
 
-### T4 — Pull resume (Linux)
+### T4 - Pull resume (Python)
 
 Re-run the T3 command verbatim.
 
 **Pass:** `copied 0, skipped (already present) 5`; `duplicates.csv` unchanged
 (no re-appended rows).
 
-### T5 — Finalize (Linux)
+### T5 - Finalize (Python)
 
 ```bash
 python3 diskpuller.py finalize --dest archive \
@@ -808,14 +829,14 @@ python3 diskpuller.py finalize --dest archive \
 - Final summary: `5 files (archives=2, clips=1, photos=2), 2 duplicate paths`.
 - `files` table: 5 rows with correct stages; `duplicates` table: 2 rows.
 
-### T6 — Config toggles (Linux)
+### T6 - Config toggles (Python)
 
 - Ship `mediatypes.cfg` as-is (archives commented out): `finalize` reports
   only `photos`/`clips` stages; a record of stage `archives` would warn
   `stage 'archives' not in config`.
 - Enable `[archives]`: same run reports `archives` and treats it as `none`.
 
-### T8 — Local disk merge (Linux)
+### T8 - Local disk merge (Python)
 
 `tests/t8-localindex-test.py`: merging a locally mounted disk into an existing
 archive, end to end. Phase 1: localindex produces per-stage manifests with
@@ -826,7 +847,7 @@ winner. Phase 2: the puller share-matches the local dir, dedups within the
 disk, never re-copies the archived file, and state/duplicates.csv stay
 consistent. 22 checks; must pass before merging a real partition.
 
-### T7 — Real-disk pilot
+### T7 - Real-disk pilot
 
 One real disk, full procedure from RUNBOOK.
 
@@ -838,7 +859,7 @@ One real disk, full procedure from RUNBOOK.
   sizes match manifest; every duplicate in `duplicates.csv` verified identical
   to its winner by content.
 
-### T9 — Cloud upload preparation (Linux)
+### T9 - Cloud upload preparation (Python)
 
 `tests/t9-cloudsync-test.py`: cloudsync with a stub rclone. The remote MD5
 listing is parsed; content already in the cloud (matched by MD5, not path) is
@@ -847,7 +868,7 @@ are skipped (earlier source wins); upload lists are exact per source with
 remote subpaths; printed rclone commands carry --files-from and --checksum;
 the MD5 cache makes reruns free. 13 checks; must pass before a real upload.
 
-### T10 — Cross-OS portability of the core suite (planned)
+### T10 - Cross-OS portability of the core suite (planned)
 
 The Python-side tests (T3b, T4, T5, T6, T8, T9) must eventually run
 on ALL THREE targets: Linux, macOS, and Windows Python (decision 23).
@@ -864,6 +885,11 @@ availability (exiftool/ffprobe), nothing architectural.
   visible bitrot is now a documented reality on two sources (NTFS disk,
   Seagate Bilder).
 - Pre-1.7 confirmed groups carry SHA-256 but no MD5 (decision 16 gap).
+- diskindexer 1.7 is pushed to the repo but NOT yet compiled on the
+  Windows PC: csc build + T2/T3 rerun (asserting the 1.7 stamp) remain
+  outstanding before the stage-C re-run can be trusted.
+- The 1.8 gold harvest (dHash, EXIF census, Thumbs.db recording -
+  decisions 24, 25) is designed but not yet built.
 - The Photos and Sync Jotta mountpoints are listing-quirky on this
   account (root recursion dead on Photos; `lsf --hash` never surfaces
   MD5s) - audits use per-month `lsjson --recursive --hash` (the account
@@ -882,15 +908,48 @@ availability (exiftool/ffprobe), nothing architectural.
 ## 9. Repository layout
 
 ```
-media-migration/
-├── DESIGN.md          ← this document
-├── RUNBOOK.md         ← operational procedure
-├── mediatypes.cfg     ← stage configuration (identical on both machines)
+Windows-media-archiver/          (github.com/Asgeirs-com)
+├── DESIGN.md          <- this document
+├── RUNBOOK.md         <- operational procedure (12 sections)
+├── mediatypes.cfg     <- stage configuration
 ├── indexer/
-│   └── diskindexer.cs
-└── puller/
-    └── diskpuller.py
-```
+│   └── diskindexer.cs    (1.7; csc-built per machine on Windows)
+├── puller/
+│   ├── diskpuller.py     (pull + finalize)
+│   ├── localindex.py     (local disks to standard manifests)
+│   └── cloudsync.py      (1.4: registry, delete list, live panel)
+└── tests/
+    ├── t2-test.ps1, t3-test.ps1          (Windows)
+    └── t4-puller-test.py, t8-localindex-test.py,
+        t9-cloudsync-test.py              (Python, synthetic-first)
 
-Keep `mediatypes.cfg` at the repo root and treat it as the single source of
-truth: edit it in the repo, then deploy the same file to both machines.
+Keep `mediatypes.cfg` at the repo root as the single source of truth:
+edit it in the repo, then deploy the same file to every machine that
+scrapes or pulls.
+
+## 10. v3 review changelog (Dec 27, expert design review)
+
+Findings and fixes applied in this version:
+
+- Data contracts re-synced to diskindexer 1.7: manifest example and
+  field list include `md5`; resume grammar documents
+  `sha256:<hex>|md5:<hex>` and the strip-after-| consumer rule;
+  planned 1.8 columns declared under the null-tolerant convention.
+- Repository layout corrected to the real repo (Windows-media-
+  archiver) with localindex, cloudsync and the tests/ suite;
+  config deployment wording no longer assumes two machines.
+- Decision 8 amended: decision 24's minimal bounded scanner is the
+  sanctioned, explicitly bounded exception to "no parser in the
+  loop"; exiftool-class parsers remain outside it.
+- Decision 18 and the state-file contract wording made machine-
+  neutral, per the decision 23 portability doctrine.
+- Test section: Python-side tests relabeled (Python) not (Linux);
+  T2/T3 criteria updated for the 1.7 md5 column and dual-hash
+  resume line; intro states the T10 cross-OS direction.
+- Known limitations now record the true current state: 1.7 pushed
+  but not yet compiled on the Windows PC; the 1.8 gold harvest
+  designed but not built.
+- Punctuation normalized (em dashes to hyphens); phrasing fixes.
+
+No decision numbers changed; every cross-reference elsewhere in
+the project (RUNBOOK, knowledge base) remains valid.
