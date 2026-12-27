@@ -1,3 +1,4 @@
+
 # DESIGN: Family Media Archive and Migration (v3)
 
 Version 2 restructured this document around the A-D lifecycle
@@ -163,6 +164,7 @@ Component map:
 | `indexer/diskindexer.cs` | Windows | Enumerate configured stages, hash dedup candidates, write JSONL manifests. Zero install: compiles with the .NET Framework `csc.exe` already on the machine (C# 5 compatible). |
 | `puller/localindex.py` | Linux | Enumerates a locally mounted disk (old NTFS partition) into standard manifests, dedup-aware of the archive via the pull state; full-sha colliders, archive duplicates reported not re-copied. |
 | `puller/cloudsync.py` | any OS (Python stdlib) | Prepares deduplicated rclone uploads to Jottacloud: global remote-MD5 skip, cross-source dedup, cached MD5s, extra reference sets (`--md5-file` local, `--md5-remote` cloud registry), live hashing panel; rclone does the verified transfers. Runs on ANY machine with the disk attached - the cloud itself is the dedup reference. |
+| `gui/mediaarchiver-gui.py` | any OS (Python stdlib) | Thin LOCAL WEB GUI over the CLIs (decision 19): form-based one-click runs with live streaming output, manifest browsing with filters and on-disk preview, AI assist pane (propose/confirm). Loopback-only (127.0.0.1); the browser does all image decoding - no Pillow, no installs. |
 | `puller/diskpuller.py` | Linux | `pull`: verified, resumable, dedup-aware copy from SMB. `finalize`: metadata pass, EXIF-date reorganize, SQLite build. Python 3.8+, standard library only. |
 | `mediatypes.cfg` | both | Stage definitions (extensions + handler). Must stay identical on both machines. |
 | `RUNBOOK.md` | both | Operational procedure, start to finish. |
@@ -282,6 +284,20 @@ The GUI is a thin client over the CLIs and the CATALOG:
   scale becomes "filter, review, delete" instead of manual singling.
 - ASSIST: the AI assistant pane - natural language to the right
   pipeline command, propose-and-confirm for anything destructive.
+
+STATUS: v1 is implemented (`gui/mediaarchiver-gui.py`, stdlib
+http.server + vanilla-JS page in one file, loopback only). Tabs:
+RUN (path settings, scan/resolve/pull/finalize/cloudsync forms,
+live output console; commands are assembled SERVER-side from
+whitelisted tools - the browser never sends executables), BROWSE
+(load a manifests dir, filter by disk/stage/name/EXIF/blocks,
+preview photos straight from the source disk with traversal
+containment enforced), ASSIST (with MISTRAL_API_KEY it proposes
+the exact invocation, which you review and run through the same
+validated path; without a key it shows local help). Not yet in
+the GUI: D-stage destructive operations (cloud delete, trash
+purge) - those stay CLI-run, deliberately, until the catalog
+exists to make them report-first.
 
 ### 3.6 The content catalog
 
@@ -555,7 +571,8 @@ CREATE INDEX idx_files_sha ON files(sha256);
       phone with a card reader could run cloudsync directly against
       the registry; iOS needs the Files/Shortcuts route. Exploration
       item, low priority while desktops work.
-    - GUI layer (Asgeir's addition, Dec 27): a graphical front end
+    - GUI layer (Asgeir's addition, Dec 27; v1 BUILT Dec 27:
+      gui/mediaarchiver-gui.py): a graphical front end
       over the CLIs - path selection, variable setting, one-click
       runs of the pipeline stages (shell scripting is not human
       friendly). BROWSES with thumbnails: local thumbs generated from
@@ -877,6 +894,24 @@ anywhere Python runs. Planned for the core/GUI hardening era; the
 expected findings are path separators and external-tool
 availability (exiftool/ffprobe), nothing architectural.
 
+### T-GUI - GUI smoke test (Python, any OS)
+
+```bash
+python3 gui/mediaarchiver-gui.py 8899 &
+# then, with a synthetic manifests dir:
+curl -s http://127.0.0.1:8899/api/state                 # version + paths
+curl -s "http://127.0.0.1:8899/api/manifests?dir=<dir>" # disks parsed
+curl -s -o /dev/null -w "%{http_code}\n" \
+  "http://127.0.0.1:8899/raw?root=<root>&path=../escape"  # MUST be 403
+```
+
+Pass: page loads; manifests parse with meta/counts; EXIF filters
+match synthetic records; /raw serves a file with the right MIME
+and REFUSES traversal; /api/run assembles whitelisted commands
+only; the assist pane works with a key (proposals) and without
+(local help). Executed against synthetic data in the authoring
+environment: all pass.
+
 ## 8. Known limitations and future work
 
 - Near-duplicate detection (same photo, different bytes) remains a
@@ -919,6 +954,8 @@ Windows-media-archiver/          (github.com/Asgeirs-com)
 │   ├── diskpuller.py     (pull + finalize)
 │   ├── localindex.py     (local disks to standard manifests)
 │   └── cloudsync.py      (1.4: registry, delete list, live panel)
+├── gui/
+│   └── mediaarchiver-gui.py (local web GUI: run, browse, assist)
 └── tests/
     ├── t2-test.ps1, t3-test.ps1          (Windows)
     └── t4-puller-test.py, t8-localindex-test.py,

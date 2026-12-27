@@ -1,3 +1,4 @@
+
 # Windows Disk Migration Runbook
 
 Move family photos and videos off old Windows hard disks onto a new external
@@ -532,6 +533,30 @@ Cautions:
   reuse detection invalidates the family on both machines. Extra remotes
   on the SAME machine (like jottaphone next to jotta) are fine.
 - Nothing here disturbs the phone: its backup keeps running untouched.
+
+## 13. The GUI (gui/mediaarchiver-gui.py, loopback-only web client)
+
+Shell scripting is not human friendly; the GUI is a thin client over
+the same CLIs (they remain scriptable - the GUI is never the only
+interface).
+
+```bash
+python3 gui/mediaarchiver-gui.py          # opens http://127.0.0.1:8765
+```
+
+- RUN tab: set the tool paths once (saved locally), then run scan /
+  resolve / pull / finalize / cloudsync from forms with live output.
+  Commands are assembled server-side from whitelisted tools - the
+  browser never sends executables.
+- BROWSE tab: point it at a manifests dir; filter by disk, stage,
+  name, EXIF presence, metadata blocks; click a photo to preview it
+  from its source disk (needs the source attached on THIS machine).
+- ASSIST tab: with MISTRAL_API_KEY set, the assistant proposes the
+  exact invocation; you review the filled form and press Run.
+  Without a key it shows local help. It proposes; you confirm.
+- SECURITY: binds 127.0.0.1 only - never port-forward or expose it.
+  Destructive D-stage operations (cloud delete, trash purge) are NOT
+  in the GUI v1: they stay CLI-run, report-first.
 
 ## 12. The delete list: cloud trash as a negative reference (cloudsync 1.4)
 
