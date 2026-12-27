@@ -36,7 +36,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.2 (2026-12-27)"
+VERSION = "2.0 (2026-12-28)"
 DEFAULT_PORT = 8765
 STATE_FILE = os.path.join(os.path.expanduser("~"), ".mediaarchiver-gui.json")
 
@@ -61,9 +61,18 @@ def detect_defaults():
                        os.path.join(here, "diskpuller.py")],
         "cloudsync": [os.path.join(here, "..", "puller", "cloudsync.py"),
                       os.path.join(here, "cloudsync.py")],
+        "localindex": [os.path.join(here, "..", "puller", "localindex.py"),
+                       os.path.join(here, "localindex.py")],
         "cfg": [os.path.join(here, "..", "mediatypes.cfg"),
                 os.path.join(here, "mediatypes.cfg"), "mediatypes.cfg"],
     }
+    try:
+        import shutil
+        rc = shutil.which("rclone")
+        if rc:
+            out["rclone"] = rc
+    except Exception:
+        pass
     out = {}
     for k, paths in cands.items():
         for path in paths:
@@ -241,11 +250,29 @@ def build_cmd(tool, a):
     dp = s.get("diskpuller", "diskpuller.py")
     cs = s.get("cloudsync", "cloudsync.py")
     if tool == "scan":
-        c = [di, a.get("root", ""), a.get("outdir", "")]
+        if sys.platform == "win32":
+            c = [di, a.get("root", ""), a.get("outdir", "")]
+            if a.get("label"):
+                c.append(a["label"])
+            if a.get("cfg"):
+                c.append(a["cfg"])
+            return c, a.get("outdir")
+        # Linux/macOS: localindex.py is the scanner (decision 23)
+        li = s.get("localindex", "localindex.py")
+        try:
+            threads = max(1, min(16, int(a.get("threads", 2))))
+        except Exception:
+            threads = 2
+        c = [sys.executable, li, "--root", a.get("root", ""),
+             "--out", a.get("outdir", ""), "--threads", str(threads)]
         if a.get("label"):
-            c.append(a["label"])
+            c += ["--label", a["label"]]
+        if a.get("state"):
+            c += ["--state", a["state"]]
         if a.get("cfg"):
-            c.append(a["cfg"])
+            c += ["--cfg", a["cfg"]]
+        if a.get("duplicates"):
+            c += ["--duplicates", a["duplicates"]]
         return c, a.get("outdir")
     if tool == "resolve":
         c = [di, "--resolve", a.get("manifests", "")]
@@ -275,6 +302,12 @@ def build_cmd(tool, a):
             c += ["--md5-remote", a["md5_remote"]]
         if a.get("trash_remote"):
             c += ["--trash-remote", a["trash_remote"]]
+        if a.get("md5_file"):
+            c += ["--md5-file", a["md5_file"]]
+        if a.get("dedup_remote"):
+            c += ["--dedup-remote", a["dedup_remote"]]
+        if s.get("rclone") and s.get("rclone") != "rclone":
+            c += ["--rclone", s["rclone"]]
         return c, None
     raise ValueError("unknown tool: %r" % tool)
 
@@ -486,7 +519,7 @@ class Handler(BaseHTTPRequestHandler):
                 cfg_sha = h.hexdigest()
             self.reply(200, json.dumps({
                 "version": VERSION, "saved": SAVED, "cfg": cfg,
-                "cfg_sha256": cfg_sha,
+                "cfg_sha256": cfg_sha, "platform": sys.platform,
                 "tools": {k: bool(SAVED.get(k)) for k in
                           ("diskindexer", "diskpuller", "cloudsync")}}))
             return
@@ -499,6 +532,16 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 with open(cfgp, encoding="utf-8") as f:
                     self.reply(200, json.dumps({"path": cfgp, "content": f.read()}))
+            return
+        if u.path == "/api/remotes":
+            rc = SAVED.get("rclone", "rclone")
+            try:
+                proc = subprocess.run([rc, "listremotes"], capture_output=True, text=True, timeout=20)
+                remotes = [r.strip() for r in proc.stdout.splitlines() if r.strip()]
+                self.reply(200, json.dumps({"remotes": remotes,
+                                            "error": (proc.stderr.strip() or None) if proc.returncode else None}))
+            except Exception as e:
+                self.reply(200, json.dumps({"remotes": [], "error": str(e)}))
             return
         if u.path == "/api/manifests":
             self.api_manifests(q)
@@ -766,15 +809,16 @@ nav button.on{color:var(--tx);background:var(--panel);border-color:var(--line)}
 main{padding:16px 18px}
 .hidden{display:none}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px}
+.hint{font-size:12px;color:var(--dim);margin:2px 0 8px}
 label{display:block;font-size:12px;color:var(--dim);margin:8px 0 2px}
 input,select{width:100%;max-width:520px;background:#101216;color:var(--tx);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font-size:13px}
-input.path{padding-right:30px}
+.pathrow{display:flex;gap:6px;align-items:center;margin-top:2px}
+.pathrow input{flex:1;max-width:520px;margin:0}
+button.pick{flex:none;width:26px;height:26px;background:#262b33;color:var(--tx);border:1px solid var(--line);border-radius:6px;cursor:pointer;font-size:12px;line-height:1;padding:0}
 .row{display:flex;gap:12px;flex-wrap:wrap}
-.row>div{flex:1;min-width:220px;position:relative}
+.row>div{flex:1;min-width:220px}
 button.act{background:var(--acc);color:#08121d;border:none;border-radius:6px;padding:8px 18px;font-size:14px;cursor:pointer;margin-top:12px;font-weight:600}
-button.act:disabled{opacity:.4;cursor:default}
 button.small{background:#262b33;color:var(--tx);border:1px solid var(--line);border-radius:6px;padding:5px 10px;font-size:12px;cursor:pointer;margin-top:10px;margin-right:6px}
-button.pick{position:absolute;right:2px;top:26px;background:#262b33;color:var(--tx);border:1px solid var(--line);border-radius:5px;width:24px;height:24px;cursor:pointer;font-size:13px;line-height:1;padding:0}
 #out{background:#0b0d10;border:1px solid var(--line);border-radius:8px;padding:10px;font:12px/1.4 ui-monospace,monospace;white-space:pre-wrap;max-height:340px;overflow-y:auto;color:#b9e3c9}
 #out.err{color:var(--err)}
 table{width:100%;border-collapse:collapse;font-size:12px}
@@ -784,9 +828,10 @@ tr:hover td{background:#20242c;cursor:pointer}
 .dim{color:var(--dim)}.ok{color:var(--ok)}.warn{color:var(--warn)}
 #modal{position:fixed;inset:0;background:rgba(0,0,0,.8);display:none;align-items:center;justify-content:center;z-index:9}
 #modal img,#modal video{max-width:94vw;max-height:90vh;border-radius:8px}
-#picker{background:var(--panel);border:1px solid var(--line);border-radius:10px;min-width:420px;max-width:80vw;max-height:80vh;display:none;flex-direction:column;padding:12px}
-#picker .head{display:flex;gap:8px;align-items:center;margin-bottom:8px}
-#plist{overflow-y:auto;min-height:120px}
+#picker{position:fixed;inset:0;background:rgba(0,0,0,.8);display:none;align-items:center;justify-content:center;z-index:8}
+.pbox{background:var(--panel);border:1px solid var(--line);border-radius:10px;min-width:440px;max-width:80vw;max-height:80vh;display:flex;flex-direction:column;padding:12px}
+.pbox .head{display:flex;gap:8px;align-items:center;margin-bottom:8px}
+#plist{overflow-y:auto;min-height:140px;min-width:380px}
 #plist div{padding:4px 8px;border-radius:4px;cursor:pointer}
 #plist div:hover{background:#262b33}
 #assistOut{background:#0b0d10;border:1px solid var(--line);border-radius:8px;padding:12px;white-space:pre-wrap;min-height:120px;max-height:320px;overflow-y:auto}
@@ -798,27 +843,44 @@ tr:hover td{background:#20242c;cursor:pointer}
 #help h1,#help h2,#help h3{color:var(--acc);margin-top:20px}
 #help .trow{font-family:ui-monospace,monospace;font-size:12px;color:var(--dim);margin:2px 0}
 #toast{position:fixed;bottom:18px;right:18px;background:#20262e;border:1px solid var(--acc);border-radius:8px;padding:10px 16px;z-index:10;display:none;max-width:60vw}
+.cfgcols{display:flex;gap:12px;flex-wrap:wrap;margin-top:8px}
+.cfgcol{flex:1;min-width:210px;background:#101216;border:1px solid var(--line);border-radius:8px;padding:10px}
+.cfgcol h4{margin:0 0 8px;font-size:13px;color:var(--acc)}
+.cfgcol .exts{display:flex;flex-wrap:wrap;gap:4px}
+.cfgcol .ext{display:inline-flex;align-items:center;gap:4px;background:#161a20;border:1px solid var(--line);border-radius:5px;padding:2px 8px;font-size:12px;cursor:pointer}
+.cfgcol .ext input{width:auto;margin:0}
+.cfgcol .addrow{display:flex;gap:6px;margin-top:10px}
+.cfgcol .addrow input{flex:1;min-width:0;margin:0;text-transform:lowercase}
+#cfgprev{background:#0b0d10;border:1px solid var(--line);border-radius:8px;padding:10px;font:12px/1.4 ui-monospace,monospace;white-space:pre-wrap;max-height:220px;overflow-y:auto;margin-top:10px}
 h3{font-size:13px;color:var(--dim);font-weight:500;margin:0 0 6px;text-transform:uppercase;letter-spacing:.05em}
 </style></head><body>
-<header><h1>mediaarchiver GUI</h1><span class="v" id="ver"></span>
+<header><h1>mediaarchiver GUI</h1><span class="v" id="ver"></span><span class="v" id="plat"></span>
 <a href="https://github.com/Asgeirs-com/Windows-media-archiver" target="_blank" style="margin-left:auto;color:var(--acc);font-size:12px;text-decoration:none">repo on GitHub</a></header>
 <nav><button id="tab-run" class="on">Run</button><button id="tab-browse">Browse</button><button id="tab-assist">Assist</button><button id="tab-settings">Settings</button><button id="tab-help">Help</button></nav>
 <main>
 
 <section id="sec-run">
- <div class="panel"><h3>Scan a disk (enumerate, metadata only)</h3><div class="row">
-  <div><label>Disk root</label><input id="s-root" class="path"></div>
+ <div class="panel"><h3>Scan a disk (enumerate, metadata only)</h3>
+  <div class="hint">Metadata only - no file is read. On Windows this runs diskindexer.exe; on Linux/macOS it runs localindex.py (the same scanner for non-NTFS disks, runbook section 7). Resolve later, with all disks attached.</div>
+  <div class="row">
+  <div><label>Disk root (or mounted disk path)</label><input id="s-root" class="path"></div>
   <div><label>Manifests out dir</label><input id="s-out" class="path"></div>
-  <div><label>Label (optional)</label><input id="s-label"></div>
+  <div><label>Label (disk identity, e.g. D-4A1B2C3D)</label><input id="s-label"></div>
   <div><label>Config (optional)</label><input id="s-cfg"></div>
- </div><button class="act" onclick="run('scan',{root:v('s-root'),outdir:v('s-out'),label:v('s-label'),cfg:v('s-cfg')})">Run scan</button></div>
+  <div><label>State file (localindex, dedups vs archive)</label><input id="s-state" class="path"></div>
+  <div><label>Duplicates csv (localindex)</label><input id="s-dup" class="path"></div>
+  <div><label>Threads (localindex)</label><input id="s-th" value="2" style="max-width:80px"></div>
+ </div><button class="act" onclick="run('scan',{root:v('s-root'),outdir:v('s-out'),label:v('s-label'),cfg:v('s-cfg'),state:v('s-state'),duplicates:v('s-dup'),threads:v('s-th')})">Run scan</button></div>
 
- <div class="panel"><h3>Resolve (global dedup + gold harvest)</h3><div class="row">
-  <div><label>Manifests dir</label><input id="r-dir" class="path"></div>
- </div><label style="margin-top:14px"><input type="checkbox" id="r-nc"> --no-confirm (skip stage 3)</label>
+ <div class="panel"><h3>Resolve (global dedup + gold harvest)</h3>
+  <div class="hint">ALL disks must be attached. Full stage 3 = the gold harvest (sha + md5 + dHash + EXIF) and the rot hunt; --no-confirm skips it (runbook section 4).</div>
+  <div class="row"><div><label>Manifests dir</label><input id="r-dir" class="path"></div></div>
+  <label style="margin-top:14px"><input type="checkbox" id="r-nc"> --no-confirm (skip stage 3)</label>
  <button class="act" onclick="run('resolve',{manifests:v('r-dir'),no_confirm:el('r-nc').checked})">Run resolve</button></div>
 
- <div class="panel"><h3>Pull (verified copy to archive)</h3><div class="row">
+ <div class="panel"><h3>Pull (verified copy to archive)</h3>
+  <div class="hint">Dedup-aware, hash-verified copy from the manifests' sources to the archive. Sources are read-only (runbook section 1).</div>
+  <div class="row">
   <div><label>Manifest glob</label><input id="pl-glob" value="manifest-*.jsonl"></div>
   <div><label>Source root</label><input id="pl-src" class="path"></div>
   <div><label>Destination</label><input id="pl-dst" class="path"></div>
@@ -826,28 +888,41 @@ h3{font-size:13px;color:var(--dim);font-weight:500;margin:0 0 6px;text-transform
  </div><label><input type="checkbox" id="pl-au"> --allow-unconfirmed (understood risk)</label>
  <button class="act" onclick="run('pull',{manifest_glob:v('pl-glob'),src_root:v('pl-src'),dest:v('pl-dst'),state:v('pl-state'),allow_unconfirmed:el('pl-au').checked})">Run pull</button></div>
 
- <div class="panel"><h3>Finalize (metadata + index.db)</h3><div class="row">
+ <div class="panel"><h3>Finalize (metadata + index.db)</h3>
+  <div class="hint">Runs exiftool/ffprobe over the archive, reorganizes by EXIF date, builds the SQLite index (runbook section 6).</div>
+  <div class="row">
   <div><label>Destination</label><input id="f-dst" class="path"></div>
   <div><label>State file</label><input id="f-state" class="path"></div>
   <div><label>DB</label><input id="f-db" value="index.db" class="path"></div>
   <div><label>Config</label><input id="f-cfg" value="mediatypes.cfg" class="path"></div>
  </div><button class="act" onclick="run('finalize',{dest:v('f-dst'),state:v('f-state'),db:v('f-db'),cfg:v('f-cfg')})">Run finalize</button></div>
 
- <div class="panel"><h3>cloudsync (dedup upload prep)</h3><div class="row">
-  <div><label>Remote</label><input id="c-remote" value="jotta:MediaArchive"></div>
+ <div class="panel"><h3>cloudsync (dedup upload prep)</h3>
+  <div class="hint">Prepares a deduplicated upload list; rclone does the verified transfer. Each machine authenticates rclone itself - never copy rclone.conf (runbook section 11). Add --trash-remote to honor the delete list (section 12).</div>
+  <div class="row">
+  <div><label>Remote</label><input id="c-remote" list="remotes" value="jotta:MediaArchive"></div>
   <div><label>Source (path:cloud-subpath)</label><input id="c-source" class="path"></div>
   <div><label>Out dir</label><input id="c-out" class="path"></div>
   <div><label>Config</label><input id="c-cfg" value="mediatypes.cfg"></div>
-  <div><label>MD5 registry (--md5-remote, optional)</label><input id="c-md5r" value="jotta:MediaArchive/.md5-registry"></div>
-  <div><label>Trash (--trash-remote, optional)</label><input id="c-trash"></div>
+  <div><label>MD5 registry (--md5-remote)</label><input id="c-md5r" list="remotes" value="jotta:MediaArchive/.md5-registry"></div>
+  <div><label>Trash (--trash-remote)</label><input id="c-trash" list="remotes"></div>
+  <div><label>Local MD5 set (--md5-file, optional)</label><input id="c-md5f" class="path"></div>
+  <div><label>Dedup vs other remote (--dedup-remote, optional)</label><input id="c-dedup" list="remotes"></div>
   <div><label>Threads</label><input id="c-th" value="4" style="max-width:80px"></div>
- </div><button class="act" onclick="run('cloudsync',{remote:v('c-remote'),source:v('c-source'),out:v('c-out'),cfg:v('c-cfg'),md5_remote:v('c-md5r'),trash_remote:v('c-trash'),threads:v('c-th')})">Run cloudsync</button></div>
+ </div>
+ <datalist id="remotes"></datalist>
+ <button class="small" onclick="refreshRemotes()">Refresh rclone remotes</button>
+ <button class="act" onclick="run('cloudsync',{remote:v('c-remote'),source:v('c-source'),out:v('c-out'),cfg:v('c-cfg'),md5_remote:v('c-md5r'),trash_remote:v('c-trash'),md5_file:v('c-md5f'),dedup_remote:v('c-dedup'),threads:v('c-th')})">Run cloudsync</button></div>
 
  <div class="panel"><h3>Output</h3><div id="out">idle</div></div>
 </section>
 
 <section id="sec-browse" class="hidden">
- <div class="panel"><div class="row">
+ <div class="panel"><h3>Browse the manifests</h3>
+  <div class="hint">The manifests are the inventory written by scan/resolve: one record per media file, with hashes and (after the 1.8 harvest) capture date, camera and metadata census. Pick the manifests dir, load the disks, then filter.
+  Filters: <b>sha</b> = content-confirmed; <b>exif</b> = has a capture date; <b>no-exif</b> = scanned with NO capture date (a non-family SUSPECT signal - downloads, screenshots, re-encodes; never a verdict: scans and editors strip EXIF too); <b>phash</b> = perceptual key computed; <b>xmp</b> = deliberately edited/curated (a KEEP signal).
+  Click a photo row to preview it from its source disk - the disk must be attached on THIS machine.</div>
+  <div class="row">
   <div><label>Manifests dir</label><input id="b-dir" class="path"></div>
  </div><button class="small" onclick="loadManifests()">Load disks</button>
  <div id="disks" style="margin-top:10px"></div></div>
@@ -876,12 +951,17 @@ h3{font-size:13px;color:var(--dim);font-weight:500;margin:0 0 6px;text-transform
 </section>
 
 <section id="sec-settings" class="hidden">
- <div class="panel"><h3>Tool paths (auto-detected from the repo layout, saved locally)</h3><div class="row">
-  <div><label>diskindexer (exe on Windows)</label><input id="p-di" class="path"></div>
+ <div class="panel"><h3>Tool paths (auto-detected from the repo layout, saved locally)</h3>
+  <div class="hint">diskindexer.exe is Windows-only (NTFS); on Linux/macOS the scan button uses localindex.py instead (decision 23). The rclone binary path is passed to cloudsync via --rclone.</div>
+  <div class="row">
+  <div><label>diskindexer.exe (Windows)</label><input id="p-di" class="path"></div>
+  <div><label>localindex.py (Linux/macOS)</label><input id="p-li" class="path"></div>
   <div><label>diskpuller.py</label><input id="p-dp" class="path"></div>
   <div><label>cloudsync.py</label><input id="p-cs" class="path"></div>
+  <div><label>rclone binary</label><input id="p-rc" class="path"></div>
   <div><label>Config file (checksum below)</label><input id="p-cfgv" class="path"></div>
  </div><button class="small" onclick="savePaths()">Save paths</button>
+ <button class="small" onclick="refreshRemotes()">Check rclone remotes (auth test)</button>
  <span id="cfgsha" class="dim"></span></div>
 
  <div class="panel"><h3>Result data (used by packaging)</h3><div class="row">
@@ -891,22 +971,17 @@ h3{font-size:13px;color:var(--dim);font-weight:500;margin:0 0 6px;text-transform
  </div><button class="small" onclick="saveDataPaths()">Save data paths</button></div>
 
  <div class="panel"><h3>Package to a backup disk</h3>
-  <p class="dim" style="margin:4px 0 8px">Copies software (the whole repo, docs included), manifests, state and index into one folder, so a disk moved between computers carries everything needed to continue. A README explains the restore.</p>
+  <p class="hint">Copies software (the whole repo, docs included), manifests, state and index into one folder, so a disk moved between computers carries everything needed to continue. A README explains the restore.</p>
   <div class="row"><div><label>Destination folder on the backup disk</label><input id="set-dest" class="path"></div></div>
   <button class="act" onclick="run('package',{dest:v('set-dest')})">Package now</button>
   <span class="dim">Progress shows in the Run tab output console.</span></div>
 
  <div class="panel"><h3>Stage setup (mediatypes.cfg)</h3>
-  <div style="margin-bottom:6px">
-   <label style="display:inline"><input type="checkbox" id="set-img" checked> Images (jpg, heic, arw...)</label>
-   <label style="display:inline;margin-left:14px"><input type="checkbox" id="set-vid" checked> Videos (mov, mp4, dv...)</label>
-   <label style="display:inline;margin-left:14px"><input type="checkbox" id="set-oth"> Others (zip, rar, 7z)</label>
-  </div>
-  <button class="small" onclick="genCfg()">Generate preset</button>
-  <button class="small" onclick="loadCfg()">Load current</button>
-  <textarea id="cfgta" spellcheck="false" style="width:100%;max-width:700px;height:230px;margin-top:8px;background:#101216;color:var(--tx);border:1px solid var(--line);border-radius:6px;font-family:ui-monospace,monospace;font-size:12px;padding:8px"></textarea>
-  <div><span id="cfgpath" class="dim"></span></div>
-  <button class="small" onclick="saveCfg()">Save config (writes the file, .bak backup)</button></div>
+  <div class="hint">Tick the file types to index per stage. The config file is WRITTEN by Save - a .bak backup of the old one is kept next to it. Keep the file identical on every machine (the checksum above verifies it).</div>
+  <div class="cfgcols" id="cfgcols"></div>
+  <div id="cfgprev"></div>
+  <button class="small" onclick="loadCfg()">Reload from file</button>
+  <button class="small" onclick="saveCfg()">Save config</button></div>
 </section>
 
 <section id="sec-help" class="hidden">
@@ -915,10 +990,10 @@ h3{font-size:13px;color:var(--dim);font-weight:500;margin:0 0 6px;text-transform
 </section>
 </main>
 <div id="modal" onclick="this.style.display='none'"></div>
-<div id="picker"><div class="head"><b>Choose a folder</b><span id="pcur" class="dim" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+<div id="picker" style="display:none"><div class="pbox" onclick="event.stopPropagation()"><div class="head"><b>Choose a folder</b><span id="pcur" class="dim" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
 <button class="small" style="margin:0" onclick="fsUp()">Up</button>
 <button class="small" style="margin:0" onclick="fsChoose()">Choose</button>
-<button class="small" style="margin:0" onclick="pickerClose()">Cancel</button></div><div id="plist"></div></div>
+<button class="small" style="margin:0" onclick="pickerClose()">Cancel</button></div><div id="plist"></div></div></div>
 <div id="toast"></div>
 <script>
 const $=id=>document.getElementById(id);
@@ -926,7 +1001,8 @@ const el=$;const v=id=>$(id).value.trim();
 function say(msg,err){const t=$('toast');t.textContent=msg;t.style.borderColor=err?'#ff8f8f':'#4da3ff';t.style.display='block';clearTimeout(t._t);t._t=setTimeout(()=>t.style.display='none',4000);}
 function tab(n){['run','browse','assist','settings','help'].forEach(k=>{$('tab-'+k).className=k===n?'on':'';$('sec-'+k).className=k===n?'':'hidden'});
  if(n==='browse'&&$('b-dir').value)loadManifests();
- if(n==='help')loadHelp();}
+ if(n==='help')loadHelp();
+ if(n==='settings'&&!$('cfgcols').dataset.done)loadCfg();}
 ['run','browse','assist','settings','help'].forEach(k=>$('tab-'+k).onclick=()=>tab(k));
 let last=0,timer=null;
 function poll(){fetch('/api/output?since='+last).then(r=>r.json()).then(o=>{last=o.last;
@@ -937,15 +1013,25 @@ function poll(){fetch('/api/output?since='+last).then(r=>r.json()).then(o=>{last
 async function run(tool,args){if(timer){say('a run is already active',true);return;}
  const r=await fetch('/api/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tool,args})});
  const o=await r.json();if(!o.ok){say(o.error||o.msg,true);return}
- say('started');const out=$('out');out.textContent='';out.className='';last=0;poll();}
-async function savePaths(){await fetch('/api/state',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({'diskindexer':v('p-di'),'diskpuller':v('p-dp'),'cloudsync':v('p-cs'),'cfg':v('p-cfgv')})});await showCfg();say('paths saved');}
+ say('started');const out=$('out');out.textContent='';out.className='';last=0;tab('run');poll();}
+async function savePaths(){await fetch('/api/state',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({'diskindexer':v('p-di'),'localindex':v('p-li'),'diskpuller':v('p-dp'),'cloudsync':v('p-cs'),'rclone':v('p-rc'),'cfg':v('p-cfgv')})});await showCfg();say('paths saved');}
+async function saveDataPaths(){await fetch('/api/state',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({'manifests_dir':v('set-manifests'),'state_file':v('set-state'),'db_path':v('set-db')})});say('data paths saved');}
 async function showCfg(){const s=await(await fetch('/api/state')).json();$('p-cfgv').value=s.saved.cfg||'';$('cfgsha').textContent=s.cfg_sha256?('cfg sha256: '+s.cfg_sha256.slice(0,16)+'... (compare across machines)'):'cfg checksum: (set a config file to verify)';}
+async function refreshRemotes(){const s=await(await fetch('/api/remotes')).json();
+ const dl=$('remotes');dl.innerHTML='';
+ (s.remotes||[]).forEach(r=>{const op=document.createElement('option');op.value=r;dl.appendChild(op);});
+ say(s.error?('rclone: '+s.error):((s.remotes||[]).length+' remotes found - they now autocomplete in cloudsync fields'),!!s.error);}
 async function init(){const s=await(await fetch('/api/state')).json();$('ver').textContent='v'+s.version.split(' ')[0];
- $('p-di').value=s.saved.diskindexer||'';$('p-dp').value=s.saved.diskpuller||'';$('p-cs').value=s.saved.cloudsync||'';
+ $('plat').textContent='('+s.platform+')';
+ $('p-di').value=s.saved.diskindexer||'';$('p-li').value=s.saved.localindex||'';$('p-dp').value=s.saved.diskpuller||'';$('p-cs').value=s.saved.cloudsync||'';
+ $('p-rc').value=s.saved.rclone||'rclone';
  $('p-cfgv').value=s.saved.cfg||'';if(s.cfg_sha256)$('cfgsha').textContent='cfg sha256: '+s.cfg_sha256.slice(0,16)+'...';
  $('set-manifests').value=s.saved.manifests_dir||'';$('set-state').value=s.saved.state_file||'';$('set-db').value=s.saved.db_path||'';
- // attach folder-pick buttons to every path input
- document.querySelectorAll('input.path').forEach(inp=>{const b=document.createElement('button');b.className='pick';b.textContent='...';b.title='pick a folder';b.onclick=e=>{e.preventDefault();pickOpen(inp.id);};inp.parentElement.appendChild(b);});}
+ document.querySelectorAll('input.path').forEach(inp=>{const w=document.createElement('div');w.className='pathrow';
+  const b=document.createElement('button');b.className='pick';b.textContent='...';b.title='pick a folder';
+  b.onclick=e=>{e.preventDefault();pickOpen(inp.id);};
+  inp.replaceWith(w);w.appendChild(b);w.appendChild(inp);});
+ if(s.platform==='win32'){['s-state','s-dup','s-th'].forEach(id=>{const e=$(id);if(e)e.parentElement.style.display='none';});}}
 let DISKS=[];
 async function loadManifests(){const d=v('b-dir');if(!d){say('enter or pick a manifests folder first',true);return;}
  const o=await(await fetch('/api/manifests?dir='+encodeURIComponent(d))).json();
@@ -988,39 +1074,75 @@ function fillProposal(p){const a=p.args||{};
  if(p.tool==='resolve'){tab('run');$('r-dir').value=a.manifests||'';$('r-nc').checked=!!a.no_confirm;}
  if(p.tool==='pull'){tab('run');$('pl-glob').value=a.manifest_glob||'';$('pl-src').value=a.src_root||'';$('pl-dst').value=a.dest||'';$('pl-state').value=a.state||'';$('pl-au').checked=!!a.allow_unconfirmed;}
  if(p.tool==='finalize'){tab('run');$('f-dst').value=a.dest||'';$('f-state').value=a.state||'';$('f-db').value=a.db||'';$('f-cfg').value=a.cfg||'';}
- if(p.tool==='cloudsync'){tab('run');$('c-remote').value=a.remote||'';$('c-source').value=a.source||'';$('c-out').value=a.out||'';$('c-cfg').value=a.cfg||'';$('c-md5r').value=a.md5_remote||'';$('c-trash').value=a.trash_remote||'';$('c-th').value=a.threads||4;}
+ if(p.tool==='cloudsync'){tab('run');$('c-remote').value=a.remote||'';$('c-source').value=a.source||'';$('c-out').value=a.out||'';$('c-cfg').value=a.cfg||'';$('c-md5r').value=a.md5_remote||'';$('c-trash').value=a.trash_remote||'';$('c-md5f').value=a.md5_file||'';$('c-dedup').value=a.dedup_remote||'';$('c-th').value=a.threads||4;}
  say('proposal loaded - review the fields, then press the tool Run button');}
 async function loadHelp(){if($('help').dataset.done)return;const h=await(await fetch('/api/runbook')).text();$('help').innerHTML=h;$('help').className='';$('help').dataset.done=1;}
-async function saveDataPaths(){await fetch('/api/state',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({'manifests_dir':v('set-manifests'),'state_file':v('set-state'),'db_path':v('set-db')})});say('data paths saved');}
+// ---- visual config editor ----
 const CFG_HEAD="; mediatypes.cfg - generated by mediaarchiver-gui\n; tool = exif | video | none; extensions: space-separated, no leading dot.\n; Keep IDENTICAL on every machine that scrapes or pulls.\n\n";
-function genCfg(){let t=CFG_HEAD;
- if($('set-img').checked)t+="[photos]\ntool = exif\nextensions = jpg jpeg heic heif arw\n\n";
- if($('set-vid').checked)t+="[clips]\ntool = video\nextensions = mov avi mp4 m4v mpg mpeg mts m2ts 3gp wmv dv mod tod\n\n";
- if($('set-oth').checked)t+="[archives]\ntool = none\nextensions = zip rar 7z\n\n";
- $('cfgta').value=t;say('preset generated - review, then Save config');}
-async function loadCfg(){const s=await(await fetch('/api/cfg-content')).json();
- if(s.error){say(s.error,true);return}
- $('cfgta').value=s.content;$('cfgpath').textContent=s.path;say('config loaded');}
-async function saveCfg(){const r=await fetch('/api/cfg-content',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({content:$('cfgta').value})});
+const CFG_STAGES=[
+ {key:"photos",title:"Images",tool:"exif",
+  universe:["jpg","jpeg","jfif","heic","heif","avif","arw","dng","nef","cr2","crw","orf","rw2","raf","sr2","pef","tif","tiff","bmp","png","gif","webp"]},
+ {key:"clips",title:"Videos",tool:"video",
+  universe:["mov","avi","mp4","m4v","3gp","mpg","mpeg","mts","m2ts","mod","tod","dv","wmv","mkv","webm","flv","vob"]},
+ {key:"archives",title:"Others (archives)",tool:"none",
+  universe:["zip","rar","7z","tar","gz","bz2","xz","iso"]}];
+let CFG_SETS={photos:new Set(),clips:new Set(),archives:new Set()};
+function parseCfg(text){CFG_SETS={photos:new Set(),clips:new Set(),archives:new Set()};
+ let cur=null;text.split('\n').forEach(line=>{line=line.split(';')[0];
+  const m=line.match(/^\s*\[(\w+)\]/);if(m){cur=m[1].toLowerCase();return;}
+  const e=line.match(/^\s*extensions\s*=\s*(.*)/);
+  if(e&&cur&&CFG_SETS[cur]!==undefined)e[1].trim().split(/\s+/).filter(Boolean).forEach(x=>CFG_SETS[cur].add(x.toLowerCase()));});}
+function genCfgText(){let t=CFG_HEAD;
+ CFG_STAGES.forEach(st=>{const exts=[...CFG_SETS[st.key]].sort();if(!exts.length)return;
+  t+="["+st.key+"]\ntool = "+st.tool+"\nextensions = "+exts.join(" ")+"\n\n";});return t;}
+function renderCfg(){const cols=$('cfgcols');cols.innerHTML='';
+ CFG_STAGES.forEach(st=>{const col=document.createElement('div');col.className='cfgcol';
+  const h=document.createElement('h4');h.textContent=st.title+' - tool: '+st.tool;col.appendChild(h);
+  const wrap=document.createElement('div');wrap.className='exts';
+  const all=[...new Set([...st.universe,...CFG_SETS[st.key]])].sort();
+  all.forEach(xt=>{const lb=document.createElement('label');lb.className='ext';
+   const cb=document.createElement('input');cb.type='checkbox';cb.checked=CFG_SETS[st.key].has(xt);
+   cb.onchange=()=>{if(cb.checked)CFG_SETS[st.key].add(xt);else CFG_SETS[st.key].delete(xt);renderPrev();};
+   lb.appendChild(cb);lb.appendChild(document.createTextNode(xt));wrap.appendChild(lb);});
+  col.appendChild(wrap);
+  const add=document.createElement('div');add.className='addrow';
+  const inp=document.createElement('input');inp.placeholder='add new type...';
+  const btn=document.createElement('button');btn.className='pick';btn.textContent='+';
+  btn.onclick=()=>{const nv=inp.value.trim().toLowerCase().replace(/^\./,'');
+   if(!nv){say('type a file extension first',true);return}
+   CFG_SETS[st.key].add(nv);renderCfg();renderPrev();say('added '+nv+' to '+st.title);};
+  add.appendChild(inp);add.appendChild(btn);col.appendChild(add);
+  cols.appendChild(col);});
+ renderPrev();}
+function renderPrev(){$('cfgprev').textContent=genCfgText();}
+async function loadCfg(){$('cfgcols').dataset.done=1;
+ const s=await(await fetch('/api/cfg-content')).json();
+ if(s.error){$('cfgprev').textContent=s.error;say(s.error,true);return}
+ parseCfg(s.content);renderCfg();say('config loaded - tick the file types you want');}
+async function saveCfg(){const r=await fetch('/api/cfg-content',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({content:genCfgText()})});
  const o=await r.json();say(o.error||('config saved'+(o.bak?' (backup: '+o.bak+')':'')),!!o.error);if(!o.error)await showCfg();}
-// ---- folder picker ----
+// ---- folder picker (on-demand overlay; browser sandbox forbids native OS dialogs) ----
 let pickTarget=null,fsCur='';
 function pickerClose(){$('picker').style.display='none';}
-function pickOpen(target){pickTarget=target;fsCur='';$('picker').style.display='flex';fsGo('');}
+function pickOpen(target){pickTarget=target;
+ const cur=$(target).value.trim();fsCur=cur&&cur.indexOf('/')>=0||cur.indexOf('\\')>=0?cur:'';
+ $('picker').style.display='flex';fsGo(fsCur);}
 async function fsGo(dir){const o=await(await fetch('/api/fs?dir='+encodeURIComponent(dir))).json();
- fsCur=o.dir;fsRender(o);}
-function fsRender(o){$('pcur').textContent=o.dir||'(computer - home / drives)';$('pcur').dataset.parent=o.parent||'';
+ fsCur=o.dir||'';fsRender(o);}
+function fsRender(o){$('pcur').textContent=o.dir||'(home / drives)';
+ $('pcur').dataset.parent=o.parent||'';
  const l=$('plist');l.innerHTML='';
  (o.entries||[]).forEach(name=>{const d=document.createElement('div');d.textContent=name;
-  d.onclick=()=>fsGo(fsCur?fsCur.replace(/[\/\\]?$/,'')+sep()+name:name);l.appendChild(d);});
+  d.ondblclick=d.onclick=()=>fsGo(fsCur?fsCur.replace(/[\/\\]?$/,'')+sep()+name:name);l.appendChild(d);});
  if(!o.entries||!o.entries.length){const d=document.createElement('div');d.className='dim';d.textContent=o.error||'(no subfolders)';l.appendChild(d);}}
-function sep(){return fsCur.indexOf('\\\\')>=0?'\\\\':'/';}
-function fsUp(){const p=$('pcur').dataset.parent;if(p!==undefined&&p!==null&&p!=='')fsGo(p);else fsGo('');}
+function sep(){return fsCur.indexOf('\\')>=0?'\\':'/';}
+function fsUp(){const p=$('pcur').dataset.parent;if(p)fsGo(p);else fsGo('');}
 function fsChoose(){if(!pickTarget){pickerClose();return}
  $(pickTarget).value=fsCur||'';pickerClose();say('folder chosen: '+fsCur);}
 init();
 </script></body></html>
 """
+
 
 # ------------------------------------------------------------------ main --
 
